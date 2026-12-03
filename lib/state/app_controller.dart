@@ -317,7 +317,7 @@ class AppController extends ChangeNotifier {
             );
         _recents.insert(0, entry);
         _sortRecents();
-        unawaited(storage.saveRecentDocuments(_recents));
+        unawaited(_saveRecents());
       }
     } catch (e) {
       result = tab.copyWith(status: TabStatus.failed, error: DocumentFileService.describeError(e));
@@ -363,7 +363,15 @@ class AppController extends ChangeNotifier {
     }
     _recents[idx] = next;
     _notify(library: true);
-    await storage.saveRecentDocuments(_recents);
+    await _saveRecents();
+  }
+
+  /// Saves the library list; a failed write leaves the previous file and is
+  /// retried with the next change (or on exit).
+  Future<void> _saveRecents() async {
+    try {
+      await storage.saveRecentDocuments(_recents);
+    } catch (_) {}
   }
 
   Future<void> togglePinRecent(String filePath) async {
@@ -493,7 +501,9 @@ class AppController extends ChangeNotifier {
 
   void unregisterFlusher(String tabId) => _flushers.remove(tabId);
 
-  /// Writes every open document's pending annotations into its PDF.
+  /// Saves everything still pending: each open reader's marks, bookmarks and
+  /// position (and the PDF itself when auto-write is on), the library and the
+  /// reading activity. Runs before the app exits or goes to the background.
   Future<void> flushAll() async {
     for (final f in _flushers.values.toList()) {
       try {
@@ -501,7 +511,10 @@ class AppController extends ChangeNotifier {
       } catch (_) {}
     }
     _activitySave?.cancel();
-    await storage.saveActivity(_activity);
+    await Future.wait([
+      storage.saveActivity(_activity).catchError((Object _) {}),
+      storage.saveRecentDocuments(_recents).catchError((Object _) {}),
+    ]);
   }
 
   @override

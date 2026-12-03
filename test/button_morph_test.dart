@@ -11,16 +11,22 @@ Rect _glassRect(WidgetTester tester, Finder finder) {
   return MatrixUtils.transformRect(box.getTransformTo(null), pills.single.rect);
 }
 
+/// Every pill of a glass body, in global coordinates.
+List<Rect> _pills(WidgetTester tester, Finder finder) {
+  final box = tester.renderObject<RenderBox>(finder);
+  final m = box.getTransformTo(null);
+  return [for (final p in tester.widget<GooGlass>(finder).shape.pills) MatrixUtils.transformRect(m, p.rect)];
+}
+
 void _near(Rect actual, Rect expected, double tolerance) {
   expect((actual.topLeft - expected.topLeft).distance, lessThanOrEqualTo(tolerance));
   expect((actual.bottomRight - expected.bottomRight).distance, lessThanOrEqualTo(tolerance));
 }
 
 void main() {
-  testWidgets('a menu starts at the full pressed group and returns to its live position', (tester) async {
+  testWidgets('a button group turns into its menu and the menu melts back into it', (tester) async {
     final left = ValueNotifier(70.0);
     late BuildContext from;
-    late Rect source;
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -40,11 +46,14 @@ void main() {
                         tooltip: 'open',
                         onAnchoredPress: (c) {
                           from = c;
-                          source = globalRectOf(c);
                           showGlassMenu<String>(
                             context: c,
-                            anchor: source,
-                            entries: const [MenuItem(value: 'x', label: 'Action')],
+                            anchor: globalRectOf(c),
+                            entries: const [
+                              MenuItem(value: 'x', label: 'Action'),
+                              MenuItem(value: 'y', label: 'Another'),
+                              MenuItem(value: 'z', label: 'Third'),
+                            ],
                           );
                         },
                       ),
@@ -57,37 +66,52 @@ void main() {
         ),
       ),
     );
-    final button = find.byType(GooGlass);
-    final finger = await tester.startGesture(tester.getCenter(find.byTooltip('open')));
-    for (var i = 0; i < 8; i++) {
-      await tester.pump(const Duration(milliseconds: 16));
-    }
-    final pressed = _glassRect(tester, button);
-    expect(pressed.width, greaterThan(88));
-    await finger.up();
+    final source = find.byType(MenuSource);
+    final group = tester.getRect(source);
+    await tester.tap(find.byTooltip('open'));
+    // The control is captured and hidden at the end of this frame; the menu
+    // draws from the next one, never both at once.
     await tester.pump();
     final surface = find.byKey(const ValueKey('menu morph surface'));
-    _near(source, pressed, .01);
-    _near(_glassRect(tester, surface), source, .01);
-    for (var i = 0; i < 7; i++) {
-      await tester.pump(const Duration(milliseconds: 12));
-      _glassRect(tester, surface);
+    expect(surface, findsNothing);
+    await tester.pump();
+    expect(tester.state<MenuSourceState>(source).hidden, isTrue);
+    final first = _pills(tester, surface);
+    expect(first, hasLength(2), reason: 'a drop shaped like the group melts into a seed of the menu');
+    final drop = first[1], seed = first[0];
+    expect((drop.center - group.center).distance, lessThan(2));
+    expect(drop.width, inInclusiveRange(group.width * .85, group.width * 1.02));
+    expect(seed.width, lessThan(group.height), reason: 'the menu grows out of a seed inside the control');
+    expect((seed.center - group.center).distance, lessThan(12));
+
+    var widest = 0.0;
+    for (var i = 0; i < 40; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      final pills = _pills(tester, surface);
+      widest = widest > pills.first.width ? widest : pills.first.width;
     }
-    final mid = _glassRect(tester, surface);
+    await tester.pumpAndSettle();
+    final card = _glassRect(tester, surface);
+    expect(card.width, 248);
+    expect(widest, greaterThan(card.width + 2), reason: 'the glass swells past its size and settles');
+    expect(card.contains(group.center), isTrue, reason: 'the menu opens over the group it came from');
+    expect(card.top, closeTo(group.top - 8, .01));
+
     Navigator.of(from).pop();
     await tester.pump();
-    _near(_glassRect(tester, surface), mid, .25);
+    _near(_pills(tester, surface).first, card, .5);
     left.value = 94;
     await tester.pump();
-    Rect last = mid;
-    for (var i = 0; i < 160; i++) {
-      await tester.pump(const Duration(milliseconds: 2));
+    List<Rect> last = const [];
+    for (var i = 0; i < 400; i++) {
+      await tester.pump(const Duration(milliseconds: 4));
       if (surface.evaluate().isEmpty) break;
-      last = _glassRect(tester, surface);
-      expect(last.width, greaterThanOrEqualTo(87.9));
+      last = _pills(tester, surface);
     }
     expect(surface, findsNothing);
-    _near(last, globalRectOf(from), 2);
+    final moved = group.shift(const Offset(24, 0));
+    _near(last.last, moved, 1.5);
+    expect(tester.state<MenuSourceState>(source).hidden, isFalse, reason: 'the real group is back in its place');
     await tester.pumpWidget(const SizedBox.shrink());
     left.dispose();
   });

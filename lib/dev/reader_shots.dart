@@ -9,6 +9,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:pdf/widgets.dart' as pw;
@@ -353,10 +354,24 @@ Future<void> main() async {
     await pdf.goToPage(pageNumber: 1, duration: Duration.zero);
     await _delay(700);
     final more = _elements(root).firstWhere((e) => e.widget is Tooltip && (e.widget as Tooltip).message == '更多');
-    // The menu mid-flight: its far edge leads and overshoots, like a drop.
-    top.onMore(more);
-    await _delay(90);
-    await snapshot('08a-menu-opening');
+    final moreButton = globalRectOf(more);
+    // Taps the real button, so its glass turns into the menu.
+    Future<void> tapMore() async {
+      final id = ++pointer;
+      touch((id) => PointerDownEvent(pointer: id, position: moreButton.center, kind: PointerDeviceKind.touch, buttons: kPrimaryButton), id);
+      await _delay(60);
+      touch((id) => PointerUpEvent(pointer: id, position: moreButton.center, kind: PointerDeviceKind.touch), id);
+    }
+
+    // The button turning into its menu and back, slowed down five times.
+    timeDilation = 5;
+    await tapMore();
+    var frame = 0;
+    for (final wait in [0, 60, 90, 120, 200, 420]) {
+      await _delay(wait);
+      await snapshot('08m-open-${++frame}');
+    }
+    timeDilation = 1;
     await _delay(600);
     await snapshot('08-more-menu');
     Future<void> menuTouchShots(String prefix) async {
@@ -383,12 +398,20 @@ Future<void> main() async {
       debugPrint('READER_SHOTS menu touch shots failed: $error');
     }
     var nav = Navigator.of(more, rootNavigator: true);
+    timeDilation = 5;
     if (nav.canPop()) nav.pop();
-    await _delay(500);
+    frame = 0;
+    for (final wait in [0, 60, 120, 200, 320, 520]) {
+      await _delay(wait);
+      await snapshot('08m-close-${++frame}');
+    }
+    timeDilation = 1;
+    await _delay(800);
+    await snapshot('08m-closed');
     await app.updatePrefs((prefs) => prefs.copyWith(themeMode: ThemeMode.dark));
     await _delay(900);
-    top.onMore(more);
-    await _delay(700);
+    await tapMore();
+    await _delay(800);
     try {
       await menuTouchShots('08-dark');
     } catch (error) {

@@ -141,10 +141,36 @@ class StorageService {
     }
   }
 
-  Future<void> saveRecentDocuments(List<RecentDocument> docs) async {
-    final base = await _baseDir();
-    final file = File(p.join(base.path, 'recent_documents.json'));
-    await file.writeAsString(const JsonEncoder.withIndent('  ').convert(docs.map((e) => e.toJson()).toList()), flush: true);
+  Future<void> saveRecentDocuments(List<RecentDocument> docs) {
+    final text = const JsonEncoder.withIndent('  ').convert(docs.map((e) => e.toJson()).toList());
+    return _serial('recents', () async {
+      final base = await _baseDir();
+      await _replace(File(p.join(base.path, 'recent_documents.json')), text);
+    });
+  }
+
+  /// Saves of one file run one after another, in the order they were asked
+  /// for: each takes its content when called and joins the queue before any
+  /// await, so an older version can never land after a newer one, and two
+  /// writes never share the temporary file.
+  final _writes = <String, Future<void>>{};
+
+  Future<void> _serial(String key, Future<void> Function() write) {
+    final next = (_writes[key] ?? Future<void>.value()).catchError((Object _) {}).then((_) => write());
+    _writes[key] = next;
+    next.whenComplete(() {
+      if (identical(_writes[key], next)) _writes.remove(key);
+    }).ignore();
+    return next;
+  }
+
+  /// Replaces [file] with [text] in one step: an exit or a crash mid-write
+  /// leaves the previous version, never half a file (an unreadable library
+  /// list would come back empty).
+  static Future<void> _replace(File file, String text) async {
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsString(text, flush: true);
+    await tmp.rename(file.path);
   }
 
   Future<DocumentAnnotationBundle?> loadBundleOrNull(String filePath) async {
@@ -185,11 +211,12 @@ class StorageService {
   Future<DocumentAnnotationBundle> loadBundle(String filePath) async =>
       await loadBundleOrNull(filePath) ?? DocumentAnnotationBundle.empty();
 
-  Future<void> saveBundle(String filePath, DocumentAnnotationBundle bundle) async {
-    final dir = await subDir('annotations');
-    final file = File(p.join(dir.path, '${docKey(filePath)}.json'));
-    final tmp = File('${file.path}.tmp');
-    await tmp.writeAsString(bundle.encode(), flush: true);
-    await tmp.rename(file.path);
+  Future<void> saveBundle(String filePath, DocumentAnnotationBundle bundle) {
+    final key = docKey(filePath);
+    final text = bundle.encode();
+    return _serial('bundle $key', () async {
+      final dir = await subDir('annotations');
+      await _replace(File(p.join(dir.path, '$key.json')), text);
+    });
   }
 }

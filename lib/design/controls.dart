@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -329,7 +332,7 @@ class GlassButton extends StatelessWidget {
           tint: tinted ? scheme.primary : null,
           brightness: 1 + (tinted ? 0.10 : 0.30) * press.clamp(0.0, 1.2),
           shadow: shadow,
-          child: content,
+          child: onMenu == null ? content : MenuSourceGlyph(child: content),
         );
         if (onMenu == null) return glass;
         return Builder(
@@ -350,7 +353,7 @@ class GlassButton extends StatelessWidget {
         ],
       );
     }
-    if (onMenu != null) button = MenuHoldGesture(onStart: open, child: button);
+    if (onMenu != null) button = MenuSource(child: MenuHoldGesture(onStart: open, child: button));
     if (tooltip != null) {
       button = Tooltip(
         message: tooltip!,
@@ -477,25 +480,154 @@ class MenuIconButton extends StatelessWidget {
       child: Semantics(
         button: true,
         label: label,
-        child: MenuHoldGesture(
-          onStart: (drag) => onMenu(context, drag),
-          child: ElasticPress(
-            onTap: () => onMenu(context),
-            pressedScale: 1.12,
-            builder: (context, press) => Container(
-              width: dim,
-              height: dim,
-              decoration: ShapeDecoration(
-                color: context.scheme.onSurface.withValues(alpha: 0.08 * press.clamp(0.0, 1.0)),
-                shape: const CircleBorder(),
+        child: MenuSource(
+          child: Builder(
+            builder: (anchor) => MenuHoldGesture(
+              onStart: (drag) => onMenu(anchor, drag),
+              child: ElasticPress(
+                onTap: () => onMenu(anchor),
+                pressedScale: 1.12,
+                builder: (context, press) => MenuSourceGlyph(
+                  child: Container(
+                    width: dim,
+                    height: dim,
+                    decoration: ShapeDecoration(
+                      color: context.scheme.onSurface.withValues(alpha: 0.08 * press.clamp(0.0, 1.0)),
+                      shape: const CircleBorder(),
+                    ),
+                    alignment: Alignment.center,
+                    child: Icon(icon, size: compact ? 20 : 22, color: context.scheme.onSurface, semanticLabel: label),
+                  ),
+                ),
               ),
-              alignment: Alignment.center,
-              child: Icon(icon, size: compact ? 20 : 22, color: context.scheme.onSurface, semanticLabel: label),
             ),
           ),
         ),
       ),
     );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Controls that turn into their menu
+// ---------------------------------------------------------------------------
+
+/// A control that turns into the glass menu it opens. While the menu is up
+/// the control is hidden: the menu grows out of a drop of glass shaped like
+/// the control and carrying a snapshot of its glyph, and on closing melts
+/// back into that drop, which becomes the control again.
+class MenuSource extends StatefulWidget {
+  const MenuSource({super.key, required this.child, this.onHidden});
+
+  final Widget child;
+
+  /// For a control whose glass an ancestor draws (a fused row of drops):
+  /// told when the control hides behind its menu and when it is back, so the
+  /// shared outline can leave it out meanwhile.
+  final ValueChanged<bool>? onHidden;
+
+  static MenuSourceState? maybeOf(BuildContext context) => context.findAncestorStateOfType<MenuSourceState>();
+
+  @override
+  State<MenuSource> createState() => MenuSourceState();
+}
+
+class MenuSourceState extends State<MenuSource> {
+  final _glyph = GlobalKey(debugLabel: 'menu source glyph');
+  int _holds = 0;
+  bool _hidden = false;
+
+  bool get hidden => _hidden;
+
+  /// The control's outline on screen.
+  Rect? get globalRect {
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.attached || !box.hasSize) return null;
+    return MatrixUtils.transformRect(box.getTransformTo(null), Offset.zero & box.size);
+  }
+
+  /// Starts turning into a menu: once this frame is drawn the glyph is
+  /// captured and the control hidden, until [MenuOrigin.end]. [anchor]
+  /// measures the control's visible outline (with any press transform), so
+  /// the glyph can be placed in it.
+  MenuOrigin begin({Rect? Function()? anchor}) {
+    final origin = MenuOrigin._(this);
+    _holds++;
+    SchedulerBinding.instance.addPostFrameCallback((_) => _capture(origin, anchor));
+    SchedulerBinding.instance.ensureVisualUpdate();
+    return origin;
+  }
+
+  void _capture(MenuOrigin origin, Rect? Function()? anchor) {
+    if (origin._ended) return;
+    if (mounted) {
+      final box = _glyph.currentContext?.findRenderObject();
+      if (box is RenderRepaintBoundary && box.attached && box.hasSize && !box.size.isEmpty) {
+        try {
+          origin.anchorRect = anchor?.call() ?? globalRect;
+          origin.glyphRect = MatrixUtils.transformRect(box.getTransformTo(null), Offset.zero & box.size);
+          origin.glyph = box.toImageSync(pixelRatio: MediaQuery.devicePixelRatioOf(context));
+        } catch (_) {
+          origin.glyph = null;
+        }
+      }
+      _setHidden(_holds > 0);
+    }
+    origin.ready.value = true;
+  }
+
+  void _release() {
+    if (_holds > 0) _holds--;
+    if (mounted) _setHidden(_holds > 0);
+  }
+
+  void _setHidden(bool value) {
+    if (_hidden == value) return;
+    setState(() => _hidden = value);
+    widget.onHidden?.call(value);
+  }
+
+  @override
+  Widget build(BuildContext context) => Opacity(opacity: _hidden ? 0 : 1, child: widget.child);
+}
+
+/// The part of a [MenuSource] its menu carries away (the icon or label,
+/// without the control's glass).
+class MenuSourceGlyph extends StatelessWidget {
+  const MenuSourceGlyph({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => RepaintBoundary(key: MenuSource.maybeOf(context)?._glyph, child: child);
+}
+
+/// A menu's hold on the control it grew out of.
+class MenuOrigin {
+  MenuOrigin._(this._source);
+
+  final MenuSourceState _source;
+
+  /// The control's glyph, captured just before it was hidden, where it was,
+  /// and the control's outline at that moment.
+  ui.Image? glyph;
+  Rect? glyphRect, anchorRect;
+
+  /// True once the control is hidden and the menu may draw in its place.
+  final ready = ValueNotifier<bool>(false);
+  bool _ended = false;
+
+  bool get ended => _ended;
+
+  /// The menu has gone: the control shows again in its place.
+  void end() {
+    if (_ended) return;
+    _ended = true;
+    _source._release();
+    if (!ready.value) ready.value = true;
+    final image = glyph;
+    glyph = null;
+    if (image != null) SchedulerBinding.instance.addPostFrameCallback((_) => image.dispose());
   }
 }
 
@@ -692,6 +824,31 @@ class GlassButtonGroup extends StatefulWidget {
 class _GlassButtonGroupState extends State<GlassButtonGroup> with SingleTickerProviderStateMixin, GooPressState {
   @override
   Widget build(BuildContext context) {
+    // The items share one capsule, so the whole capsule becomes the menu.
+    final opensMenus = widget.items.any((i) => i.onMenu != null || i.onAnchoredPress != null);
+    final group = _build(context, opensMenus);
+    return opensMenus ? MenuSource(child: group) : group;
+  }
+
+  Widget _build(BuildContext context, bool opensMenus) {
+    final row = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < widget.items.length; i++)
+          GooItem(
+            item: widget.items[i],
+            size: widget.size ?? context.barButtonSize,
+            swell: 0,
+            onDown: (local, global) => pressDown(i, local + Offset(i * (widget.size ?? context.barButtonSize), 0), global),
+            onMove: (global) {
+              if (active == i) pressMove(global);
+            },
+            onUp: () {
+              if (active == i) pressUp();
+            },
+          ),
+      ],
+    );
     final s = widget.size ?? context.barButtonSize;
     final bounds = Rect.fromLTWH(0, 0, s * widget.items.length, s);
     pullLimit = s * .68;
@@ -700,24 +857,7 @@ class _GlassButtonGroupState extends State<GlassButtonGroup> with SingleTickerPr
       onExit: (_) => hoverExit(),
       child: AnimatedBuilder(
         animation: motion,
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (var i = 0; i < widget.items.length; i++)
-              GooItem(
-                item: widget.items[i],
-                size: s,
-                swell: 0,
-                onDown: (local, global) => pressDown(i, local + Offset(i * s, 0), global),
-                onMove: (global) {
-                  if (active == i) pressMove(global);
-                },
-                onUp: () {
-                  if (active == i) pressUp();
-                },
-              ),
-          ],
-        ),
+        child: opensMenus ? MenuSourceGlyph(child: row) : row,
         builder: (context, child) {
           final amount = press.value.clamp(0.0, 1.4);
           return ConnectedPressTransform(
@@ -763,6 +903,9 @@ class GlassActionRow extends StatefulWidget {
 }
 
 class _GlassActionRowState extends State<GlassActionRow> with SingleTickerProviderStateMixin, GooPressState {
+  /// Drops currently turned into their menu, left out of the shared outline.
+  final _hidden = <int>{};
+
   @override
   Widget build(BuildContext context) {
     final s = widget.size ?? context.barButtonSize;
@@ -783,13 +926,18 @@ class _GlassActionRowState extends State<GlassActionRow> with SingleTickerProvid
           final neck = 17 * math.max(p.clamp(0.0, 1.0), (tug.distance / 12).clamp(0.0, 1.0)).toDouble();
           final pills = <GlassPill>[];
           final blends = <double>[];
+          final items = <GlassPill>[];
           for (var i = 0; i < n; i++) {
             final g = i == active ? 4.0 * p : 0.0;
             var rect = Rect.fromLTWH(i * (s + gap), 0, s, s).inflate(g);
             if (i == active) rect = stretchRect(rect, tug);
-            pills.add(GlassPill(rect, rect.shortestSide / 2));
-            blends.add(i > 0 && (i == active || i - 1 == active) ? neck : 0);
+            final pill = GlassPill(rect, rect.shortestSide / 2);
+            items.add(pill);
+            if (_hidden.contains(i)) continue;
+            pills.add(pill);
+            blends.add(pills.length > 1 && (i == active || i - 1 == active) ? neck : 0);
           }
+          if (pills.isEmpty) pills.add(GlassPill(Rect.fromCenter(center: items.first.rect.center, width: 0, height: 0), 0));
           return SizedBox(
             width: w,
             height: s,
@@ -805,20 +953,23 @@ class _GlassActionRowState extends State<GlassActionRow> with SingleTickerProvid
                 children: [
                   for (var i = 0; i < n; i++) ...[
                     if (i > 0) SizedBox(width: gap),
-                    _GlassActionOrigin(
-                      rect: pills[i].rect.shift(Offset(-i * (s + gap), 0)),
-                      child: GooItem(
-                        item: widget.items[i],
-                        size: s,
-                        swell: i == active ? p : 0,
-                        shift: i == active ? tug * 0.35 : Offset.zero,
-                        onDown: (local, global) => pressDown(i, local + Offset(i * (s + gap), 0), global),
-                        onMove: (global) {
-                          if (active == i) pressMove(global);
-                        },
-                        onUp: () {
-                          if (active == i) pressUp();
-                        },
+                    _item(
+                      i,
+                      _GlassActionOrigin(
+                        rect: items[i].rect.shift(Offset(-i * (s + gap), 0)),
+                        child: GooItem(
+                          item: widget.items[i],
+                          size: s,
+                          swell: i == active ? p : 0,
+                          shift: i == active ? tug * 0.35 : Offset.zero,
+                          onDown: (local, global) => pressDown(i, local + Offset(i * (s + gap), 0), global),
+                          onMove: (global) {
+                            if (active == i) pressMove(global);
+                          },
+                          onUp: () {
+                            if (active == i) pressUp();
+                          },
+                        ),
                       ),
                     ),
                   ],
@@ -828,6 +979,16 @@ class _GlassActionRowState extends State<GlassActionRow> with SingleTickerProvid
           );
         },
       ),
+    );
+  }
+
+  Widget _item(int i, Widget child) {
+    final item = widget.items[i];
+    if (item.onMenu == null && item.onAnchoredPress == null) return child;
+    return MenuSource(
+      key: ValueKey('menu source $i'),
+      onHidden: (hidden) => setState(() => hidden ? _hidden.add(i) : _hidden.remove(i)),
+      child: MenuSourceGlyph(child: child),
     );
   }
 }

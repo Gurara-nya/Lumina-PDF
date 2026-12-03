@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/services.dart';
@@ -25,21 +26,34 @@ class _LuminaAppState extends State<LuminaApp> {
   late ThemeData _darkTheme;
   late final AppLifecycleListener _lifecycle;
 
+  /// Shown while closing waits on a slow save.
+  final _saving = ValueNotifier<bool>(false);
+
   @override
   void initState() {
     super.initState();
     _lifecycle = AppLifecycleListener(
       onExitRequested: () async {
-        // Write pending annotations into their PDFs before the window closes.
-        await widget.app.flushAll();
+        // Everything pending is saved before the window closes. A slow write
+        // (a large PDF) shows that it is saving; a stuck one (a file locked by
+        // another program) never keeps the window open for long, and its
+        // marks are safe in Lumina's own copy either way.
+        final hint = Timer(const Duration(milliseconds: 200), () => _saving.value = true);
+        try {
+          await widget.app.flushAll().timeout(const Duration(seconds: 15));
+        } catch (_) {}
+        hint.cancel();
         return AppExitResponse.exit;
       },
+      // Phones may end a hidden app at any time; desktops hide it when minimised.
+      onHide: () => unawaited(widget.app.flushAll()),
     );
   }
 
   @override
   void dispose() {
     _lifecycle.dispose();
+    _saving.dispose();
     super.dispose();
   }
 
@@ -84,12 +98,53 @@ class _LuminaAppState extends State<LuminaApp> {
                 statusBarBrightness: dark ? Brightness.dark : Brightness.light,
                 systemNavigationBarIconBrightness: dark ? Brightness.light : Brightness.dark,
               ),
-              child: GlassTheme(data: glass, child: child ?? const SizedBox.shrink()),
+              child: GlassTheme(
+                data: glass,
+                child: Stack(
+                  children: [
+                    Positioned.fill(child: child ?? const SizedBox.shrink()),
+                    ValueListenableBuilder<bool>(
+                      valueListenable: _saving,
+                      builder: (context, saving, _) => saving ? const _SavingOnExit() : const SizedBox.shrink(),
+                    ),
+                  ],
+                ),
+              ),
             );
           },
           home: app.initialized ? WorkspaceShortcuts(app: app, child: RepaintBoundary(child: AppShell(app: app))) : const _Splash(),
         );
       },
+    );
+  }
+}
+
+/// Covers the app while closing waits for pending marks to be written.
+class _SavingOnExit extends StatelessWidget {
+  const _SavingOnExit();
+
+  @override
+  Widget build(BuildContext context) {
+    return Positioned.fill(
+      child: ColoredBox(
+        color: Colors.black.withValues(alpha: .18),
+        child: Center(
+          child: LiquidGlass(
+            borderRadius: 24,
+            variant: GlassVariant.thick,
+            shadow: GlassShadow.menu,
+            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 18),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const MorphLoader(size: 28),
+                const SizedBox(width: 14),
+                Text('正在保存批注…', style: context.text.bodyMedium),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

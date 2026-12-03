@@ -37,29 +37,31 @@ const _entries = [
 ];
 
 void main() {
-  testWidgets('the far edge of an opening menu leads and overshoots, then settles', (tester) async {
+  testWidgets('a menu beside a plain anchor grows out of it like a drop and settles', (tester) async {
     final host = await _host(tester);
     const anchor = Rect.fromLTWH(40, 40, 44, 44);
     showGlassMenu<String>(context: host, anchor: anchor, entries: _entries);
     await tester.pump();
-    expect(_glassRect(tester, _surface), anchor, reason: 'the glass starts as the trigger');
+    final seed = _glassRect(tester, _surface);
+    expect(seed.width, lessThan(30), reason: 'the glass starts as a small drop');
+    expect(anchor.inflate(2).contains(seed.center), isTrue, reason: 'at the anchor point nearest the menu');
     final frames = <Rect>[];
-    for (var i = 0; i < 50; i++) {
+    final radii = <double>[];
+    for (var i = 0; i < 40; i++) {
       await tester.pump(const Duration(milliseconds: 16));
       frames.add(_glassRect(tester, _surface));
+      radii.add(tester.widget<GooGlass>(_surface).shape.pills.single.radius);
     }
     await tester.pumpAndSettle();
     final rest = _glassRect(tester, _surface);
-    expect(rest.top, closeTo(anchor.bottom + 8, .01));
-    // The bottom edge travels furthest: it passes its place and comes back,
-    // while the top edge (next to the trigger) only follows.
-    final deepest = frames.map((r) => r.bottom).reduce((a, b) => a > b ? a : b);
-    expect(deepest, greaterThan(rest.bottom + 1));
-    expect(deepest, lessThan(rest.bottom + 18), reason: 'the overshoot stays small');
-    final early = frames[5];
-    expect((early.bottom - anchor.bottom) / (rest.bottom - anchor.bottom),
-        greaterThan((early.top - anchor.top) / (rest.top - anchor.top)));
-    expect(frames.every((r) => r.top >= anchor.top - .01), isTrue);
+    expect(rest.top, closeTo(anchor.bottom + 8, .01), reason: 'opened below the anchor');
+    expect(rest.left, anchor.left);
+    final widest = frames.map((r) => r.width).reduce((a, b) => a > b ? a : b);
+    expect(widest, greaterThan(rest.width + 2), reason: 'it swells past its size');
+    expect(widest, lessThan(rest.width * 1.08), reason: 'and only a little');
+    // Round while small, then the corners square off to the menu's.
+    expect(radii[1], closeTo(frames[1].shortestSide / 2, .01));
+    expect(tester.widget<GooGlass>(_surface).shape.pills.single.radius, 22);
   });
 
   testWidgets('a finger swells the menu glass, lifts a lens and stretches the glass past its edge', (tester) async {

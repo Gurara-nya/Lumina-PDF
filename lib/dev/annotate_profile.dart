@@ -328,6 +328,81 @@ Future<void> main() async {
         if (controller.annotationCount == before) throw StateError('Highlight was not added');
       }
 
+      // Dragging the end handle by touch along a line, then down two lines.
+      {
+        final from = nth('Liquid glass', 1);
+        final id = ++pointer;
+        final at = globalOfChar(from + 1);
+        GestureBinding.instance.handlePointerEvent(PointerDownEvent(pointer: id, position: at, kind: PointerDeviceKind.touch));
+        await _delay(700);
+        GestureBinding.instance.handlePointerEvent(PointerUpEvent(pointer: id, position: at, kind: PointerDeviceKind.touch));
+        await pdf.textSelectionDelegate.setTextSelectionPointRange(
+          PdfTextSelectionRange.fromPoints(PdfTextSelectionPoint(text, from), PdfTextSelectionPoint(text, from + 12)),
+        );
+        await _delay(700);
+        final handle = _elements(root).where((e) {
+          final w = e.widget;
+          return w is CustomPaint &&
+              w.painter?.runtimeType.toString() == '_SelectionHandlePainter' &&
+              (w.painter as dynamic).isStart == false;
+        }).firstOrNull;
+        if (handle == null) {
+          final painters = {
+            for (final e in _elements(root))
+              if (e.widget is CustomPaint && (e.widget as CustomPaint).painter != null)
+                (e.widget as CustomPaint).painter.runtimeType.toString(),
+          };
+          throw StateError(
+            'No end handle (selected: ${pdf.textSelectionDelegate.hasSelectedText}, '
+            'routes: ${_elements(root).where((e) => e.widget is ModalBarrier).length}, painters: $painters)',
+          );
+        }
+        final box = handle.findRenderObject()! as RenderBox;
+        final rect = box.localToGlobal(Offset.zero) & box.size;
+        final start = Offset(rect.center.dx, rect.bottom - 10);
+        await measure('$name selection drag', () async {
+          final drag = ++pointer;
+          GestureBinding.instance.handlePointerEvent(
+            PointerDownEvent(pointer: drag, position: start, kind: PointerDeviceKind.touch, buttons: kPrimaryButton),
+          );
+          var last = start;
+          for (var k = 1; k <= 90; k++) {
+            await _delay(8);
+            final next = start + Offset(k * 3.0, k > 60 ? (k - 60) * 1.4 : 0);
+            GestureBinding.instance.handlePointerEvent(
+              PointerMoveEvent(pointer: drag, position: next, delta: next - last, kind: PointerDeviceKind.touch, buttons: kPrimaryButton),
+            );
+            last = next;
+          }
+          GestureBinding.instance.handlePointerEvent(PointerUpEvent(pointer: drag, position: last, kind: PointerDeviceKind.touch));
+        }, settleMs: 500);
+        await pdf.textSelectionDelegate.clearTextSelection();
+        await _delay(400);
+      }
+
+      // Opening and closing the more menu: the button turns into the menu.
+      {
+        final more = _elements(root).firstWhere(
+          (e) =>
+              e.widget is Tooltip &&
+              (e.widget as Tooltip).message == '更多' &&
+              e.findAncestorWidgetOfExactType<Offstage>()?.offstage != true,
+        );
+        final box = more.findRenderObject()! as RenderBox;
+        final center = box.localToGlobal(box.size.center(Offset.zero));
+        Future<void> tap(Offset at) async {
+          final id = ++pointer;
+          GestureBinding.instance.handlePointerEvent(
+            PointerDownEvent(pointer: id, position: at, kind: PointerDeviceKind.touch, buttons: kPrimaryButton),
+          );
+          await _delay(50);
+          GestureBinding.instance.handlePointerEvent(PointerUpEvent(pointer: id, position: at, kind: PointerDeviceKind.touch));
+        }
+
+        await measure('$name menu open', () => tap(center), settleMs: 700);
+        await measure('$name menu close', () => tap(const Offset(300, 600)), settleMs: 800);
+      }
+
       controller.selectTool(AnnotationTool.pen);
       await _delay(500);
       // Strokes go through the visible part of the first page.

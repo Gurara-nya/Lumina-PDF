@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/physics.dart';
@@ -8,6 +9,7 @@ import '../design/colors.dart';
 import '../design/fold_layout.dart';
 import '../design/motion.dart';
 import '../design/navigation.dart';
+import '../design/overlays.dart';
 import '../design/tokens.dart';
 import '../design/transitions.dart';
 import '../models/document_session.dart';
@@ -44,6 +46,36 @@ class _AppShellState extends State<AppShell> {
   double _scrollRun = 0;
   ShellPage? _lastPage;
 
+  /// When back was last pressed on the library, arming the next press to exit.
+  DateTime? _exitArmed;
+
+  /// Android back outside the reader (which answers its own): the other
+  /// pages return to the library, and on the library a second press within
+  /// two seconds leaves the app, once everything pending is saved.
+  void _onBack() {
+    if (app.activeTabId != null) return;
+    if (app.page != ShellPage.library) {
+      app.showLibrary();
+      return;
+    }
+    final now = DateTime.now();
+    final armed = _exitArmed;
+    if (armed != null && now.difference(armed) < const Duration(seconds: 2)) {
+      _exitArmed = null;
+      unawaited(_exit());
+      return;
+    }
+    _exitArmed = now;
+    AppToast.show(context, '再按一次返回键退出');
+  }
+
+  Future<void> _exit() async {
+    try {
+      await app.flushAll().timeout(const Duration(seconds: 8));
+    } catch (_) {}
+    await SystemNavigator.pop();
+  }
+
   bool _onScroll(ScrollNotification n) {
     if (n.depth != 0 || n.metrics.axis != Axis.vertical || !context.isCompact) return false;
     if (n is ScrollUpdateNotification) {
@@ -68,45 +100,51 @@ class _AppShellState extends State<AppShell> {
           _dockMinimized = false;
           _scrollRun = 0;
         }
-        return Scaffold(
-          backgroundColor: context.colors.page,
-          body: Stack(
-            children: [
-              Positioned.fill(
-                child: NotificationListener<ScrollNotification>(
-                  onNotification: _onScroll,
-                  child: RepaintBoundary(child: _WorkspaceStage(app: app)),
+        return PopScope(
+          canPop: false,
+          onPopInvokedWithResult: (popped, _) {
+            if (!popped) _onBack();
+          },
+          child: Scaffold(
+            backgroundColor: context.colors.page,
+            body: Stack(
+              children: [
+                Positioned.fill(
+                  child: NotificationListener<ScrollNotification>(
+                    onNotification: _onScroll,
+                    child: RepaintBoundary(child: _WorkspaceStage(app: app)),
+                  ),
                 ),
-              ),
-              Positioned.fill(
-                child: FoldWorkspace(
-                  primary: (context, _) => Align(
-                    alignment: Alignment.bottomCenter,
-                    child: TweenAnimationBuilder<double>(
-                      tween: Tween(begin: showDock ? 1.0 : 0.0, end: showDock ? 1.0 : 0.0),
-                      duration: Motion.reduced(context) ? Duration.zero : const Duration(milliseconds: 190),
-                      curve: Curves.easeInOut,
-                      child: NavigationDock(
-                        destinations: _destinations,
-                        selectedIndex: app.page.index,
-                        onSelected: (i) => app.showPage(ShellPage.values[i]),
-                        minimized: _dockMinimized && context.isCompact,
-                        onExpand: () => setState(() => _dockMinimized = false),
-                      ),
-                      builder: (context, t, child) => t <= .001
-                          ? const SizedBox.shrink()
-                          : IgnorePointer(
-                              ignoring: !showDock,
-                              child: Opacity(
-                                opacity: t,
-                                child: Transform.translate(offset: Offset(0, 14 * (1 - t)), child: child),
+                Positioned.fill(
+                  child: FoldWorkspace(
+                    primary: (context, _) => Align(
+                      alignment: Alignment.bottomCenter,
+                      child: TweenAnimationBuilder<double>(
+                        tween: Tween(begin: showDock ? 1.0 : 0.0, end: showDock ? 1.0 : 0.0),
+                        duration: Motion.reduced(context) ? Duration.zero : const Duration(milliseconds: 190),
+                        curve: Curves.easeInOut,
+                        child: NavigationDock(
+                          destinations: _destinations,
+                          selectedIndex: app.page.index,
+                          onSelected: (i) => app.showPage(ShellPage.values[i]),
+                          minimized: _dockMinimized && context.isCompact,
+                          onExpand: () => setState(() => _dockMinimized = false),
+                        ),
+                        builder: (context, t, child) => t <= .001
+                            ? const SizedBox.shrink()
+                            : IgnorePointer(
+                                ignoring: !showDock,
+                                child: Opacity(
+                                  opacity: t,
+                                  child: Transform.translate(offset: Offset(0, 14 * (1 - t)), child: child),
+                                ),
                               ),
-                            ),
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         );
       },
@@ -126,10 +164,7 @@ class _WorkspaceStage extends StatefulWidget {
 }
 
 class _WorkspaceStageState extends State<_WorkspaceStage> with TickerProviderStateMixin {
-  late final AnimationController _t = AnimationController.unbounded(
-    vsync: this,
-    value: widget.app.activeTabId == null ? 0 : 1,
-  );
+  late final AnimationController _t = AnimationController.unbounded(vsync: this, value: widget.app.activeTabId == null ? 0 : 1);
 
   /// Predictive-back progress shown on the reader (0 = none).
   late final AnimationController _back = AnimationController.unbounded(vsync: this);
@@ -217,14 +252,7 @@ class _WorkspaceStageState extends State<_WorkspaceStage> with TickerProviderSta
       _entering = false;
       _shelfSnapshot.allowSnapshotting = false;
       _t
-          .animateWith(
-            SpringSimulation(
-              SpringDescription.withDampingRatio(mass: 1, stiffness: 340, ratio: 1),
-              _t.value,
-              0,
-              _t.velocity,
-            ),
-          )
+          .animateWith(SpringSimulation(SpringDescription.withDampingRatio(mass: 1, stiffness: 340, ratio: 1), _t.value, 0, _t.velocity))
           .whenComplete(() {
             if (mounted && _lastTarget == 0) setState(() {});
           });
@@ -276,9 +304,7 @@ class _WorkspaceStageState extends State<_WorkspaceStage> with TickerProviderSta
           entering: _entering && app.activeTabId == tab.id,
           paperEntrance: _entering && app.activeTabId == tab.id ? _t : null,
           launchRect: _origin,
-          painting:
-              tab.id == _leavingTab ||
-              (tab.id == _shownTab && (app.activeTabId != null || _t.isAnimating || _t.value > .001)),
+          painting: tab.id == _leavingTab || (tab.id == _shownTab && (app.activeTabId != null || _t.isAnimating || _t.value > .001)),
         ),
     };
     return LayoutBuilder(
@@ -289,8 +315,7 @@ class _WorkspaceStageState extends State<_WorkspaceStage> with TickerProviderSta
           builder: (context, _) {
             final t = _t.value;
             final readerVisible = t > 0.001 && _shownTab != null && tabs.any((x) => x.id == _shownTab);
-            final origin =
-                _origin ?? Rect.fromCenter(center: full.center, width: full.width * 0.86, height: full.height * 0.86);
+            final origin = _origin ?? Rect.fromCenter(center: full.center, width: full.width * 0.86, height: full.height * 0.86);
             final geometry = _entering ? Curves.easeOutCubic.transform(t.clamp(0, 1)) : t.clamp(-.2, 1.2);
             var rect = Rect.lerp(origin, full, geometry)!;
             var radius = (1 - t).clamp(0.0, 1.0) * Corners.xl;
@@ -395,13 +420,8 @@ class _WorkspaceStageState extends State<_WorkspaceStage> with TickerProviderSta
             child: Transform(
               transform: _entering ? Matrix4.identity() : transform,
               child: ClipRSuperellipse(
-                borderRadius: BorderRadius.circular(
-                  visible && !_entering ? radius / math.max(0.3, math.min(scaleX, scaleY)) : 0,
-                ),
-                child: Opacity(
-                  opacity: visible && !_entering ? Curves.easeOut.transform(t.clamp(0.0, 1.0)) * fade : 1,
-                  child: reader,
-                ),
+                borderRadius: BorderRadius.circular(visible && !_entering ? radius / math.max(0.3, math.min(scaleX, scaleY)) : 0),
+                child: Opacity(opacity: visible && !_entering ? Curves.easeOut.transform(t.clamp(0.0, 1.0)) * fade : 1, child: reader),
               ),
             ),
           ),

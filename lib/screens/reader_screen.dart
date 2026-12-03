@@ -138,9 +138,18 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   bool _hasSelection = false, _applyingSelection = false;
   Rect? _selectionDocRect;
-  PdfTextSelectionRange? _selectionRange;
   PdfTextSelectionAnchor? _draggingSelectionAnchor;
   final Map<int, PdfPageText> _selectionCachedPages = {};
+
+  // The selection as its outline, the loupe and the handles draw it. They
+  // listen to these themselves, so following a finger repaints them alone,
+  // never the reader or the PDF viewer.
+  final _selection = ValueNotifier<PdfTextSelectionRange?>(null);
+  final _handleDrag = ValueNotifier<SelectionHandleDrag?>(null);
+  final _pageTouched = ValueNotifier<bool>(false);
+  final _selectionPages = ValueNotifier<int>(0);
+  Offset? _lastPointer;
+  double _handleGrab = 0;
   final Set<int> _loadingSelectionPages = {};
   final _pagePointers = <int>{};
   Offset? _handledPreviewTap;
@@ -185,7 +194,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _c.addListener(_onReaderChanged);
     _viewer.addListener(_onViewerChanged);
     WidgetsBinding.instance.addObserver(this);
-    _app.registerFlusher(_tab.id, _flushToPdf);
+    _app.registerFlusher(_tab.id, _saveAll);
     if (_tab.status == TabStatus.ready) _loadState();
   }
 
@@ -255,12 +264,6 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _app.readerBack.cancel();
   }
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
-      unawaited(_flushToPdf());
-    }
-  }
 
   @override
   void dispose() {
@@ -275,6 +278,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _viewer.removeListener(_onViewerChanged);
     _viewer.visibleRenderState.removeListener(_onFirstPaint);
     _searcher.dispose();
+    _selection.dispose();
+    _handleDrag.dispose();
+    _pageTouched.dispose();
+    _selectionPages.dispose();
     unawaited(_flushToPdf());
     _c.dispose();
     _focus.dispose();
@@ -337,6 +344,14 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       } catch (_) {}
     }
     return out;
+  }
+
+  /// Everything this reader still holds: its sidecar (marks, bookmarks and
+  /// reading position, which otherwise wait for a short debounce) and, with
+  /// auto-write on, the PDF. Called when the app exits or is hidden.
+  Future<void> _saveAll() async {
+    await _flushToPdf();
+    await _c.saveSidecar();
   }
 
   Future<void> _flushToPdf() async {
@@ -578,6 +593,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   // scroll, or pinch recognizers. Its general tap waits for a possible double tap.
   void _pageDown(PointerDownEvent e) {
     _pagePointers.add(e.pointer);
+    _lastPointer = e.position;
+    _pageTouched.value = true;
     _handledPreviewTap = null;
     _pendingPreview = null;
     if (_pagePointers.length != 1 ||
@@ -596,6 +613,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   void _pageUp(PointerUpEvent e) {
     _pagePointers.remove(e.pointer);
+    _pageTouched.value = _pagePointers.isNotEmpty;
     final pending = _pendingPreview;
     _pendingPreview = null;
     if (pending == null ||
@@ -673,47 +691,54 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     if (!mounted) return;
     final range = selection.textSelectionPointRange;
     final has = selection.hasSelectedText && range != null && _viewer.isReady;
+    // The outline, loupe and handles redraw from this on their own.
+    _selection.value = has ? range : null;
     Rect? bounds;
     if (has) {
-      // The two handles already carry their character geometry, including
-      // across pages. Locating this toolbar should never load intermediate pages.
-      Rect at(PdfTextSelectionPoint point) {
-        final i = point.text.pageNumber - 1;
-        return point.text.charRects[point.index].toRectInDocument(
-          page: _viewer.document.pages[i],
-          pageRect: _viewer.layout.pageLayouts[i],
-        );
+      if (range.start.isValid && range.end.isValid && range.start.text.pageNumber != range.end.text.pageNumber) {
+        _warmIntermediateSelectionPages(range.start.text.pageNumber, range.end.text.pageNumber);
       }
-
-      if (range.start.isValid && range.end.isValid) {
-        bounds = at(range.start).expandToInclude(at(range.end));
-        if (range.start.text.pageNumber == range.end.text.pageNumber) {
-          final pageRects = extractSelectionDocumentRects(range: range, viewer: _viewer)[range.start.text.pageNumber];
-          if (pageRects != null && pageRects.isNotEmpty) {
-            bounds = pageRects.reduce((a, b) => a.expandToInclude(b));
-          }
-        } else {
-          _warmIntermediateSelectionPages(range.start.text.pageNumber, range.end.text.pageNumber);
-        }
-      }
+      // A held handle hides the toolbar; its place is worked out on release.
+      bounds = _draggingSelectionAnchor == null ? _selectionBounds(range) : _selectionDocRect;
       if (_c.selectedAnnotationId != null) _c.selectAnnotation(null);
     } else {
       _draggingSelectionAnchor = null;
+      _handleDrag.value = null;
     }
-    if (_hasSelection != has || bounds != _selectionDocRect || _selectionRange != (has ? range : null)) {
+    if (_hasSelection != has || bounds != _selectionDocRect) {
       setState(() {
         _hasSelection = has;
         _selectionDocRect = bounds;
-        _selectionRange = has ? range : null;
       });
     }
+  }
+
+  /// Where the selection sits on the page, for its toolbar.
+  Rect? _selectionBounds(PdfTextSelectionRange range) {
+    if (!_viewer.isReady || !range.start.isValid || !range.end.isValid) return null;
+    // The two handles already carry their character geometry, including
+    // across pages. Locating this toolbar should never load intermediate pages.
+    Rect at(PdfTextSelectionPoint point) {
+      final i = point.text.pageNumber - 1;
+      return point.text.charRects[point.index].toRectInDocument(
+        page: _viewer.document.pages[i],
+        pageRect: _viewer.layout.pageLayouts[i],
+      );
+    }
+
+    var bounds = at(range.start).expandToInclude(at(range.end));
+    if (range.start.text.pageNumber == range.end.text.pageNumber) {
+      final pageRects = extractSelectionDocumentRects(range: range, viewer: _viewer)[range.start.text.pageNumber];
+      if (pageRects != null && pageRects.isNotEmpty) bounds = pageRects.reduce((a, b) => a.expandToInclude(b));
+    }
+    return bounds;
   }
 
   Widget _buildSelectionHandle(
     BuildContext context,
     PdfTextSelectionAnchor anchor,
     PdfViewerTextSelectionAnchorHandleState state,
-  ) => buildLiquidSelectionHandle(context, anchor, state, _viewer);
+  ) => buildLiquidSelectionHandle(context, anchor, state, _viewer, drag: _handleDrag);
 
   Offset _calcSelectionHandleOffset(
     BuildContext context,
@@ -739,7 +764,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     position,
     darkPage: _c.readingColorMode == ReadingColorMode.darkInvert,
     selection: () {
-      final range = _selectionRange;
+      final range = _selection.value;
       if (range == null || !_viewer.isReady) return const [];
       final page = anchor.page.pageNumber;
       final rects = extractSelectionDocumentRects(
@@ -751,16 +776,38 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     },
   );
 
+  /// How far a held edge may be drawn from its character: about one.
+  static double _reachOf(PdfTextSelectionAnchor anchor) => math.max(anchor.rect.width, anchor.rect.height * .35);
+
+  // A held handle: the selection still snaps to characters (pdfrx), while
+  // its outline and the handle follow the finger itself, every frame.
   void _onSelectionHandlePanStart(PdfTextSelectionAnchor anchor) {
+    final edge = anchor.type == PdfTextSelectionAnchorType.a ? anchor.rect.left : anchor.rect.right;
+    final p = _lastPointer;
+    final finger = p == null || !_viewer.isReady ? null : _viewer.globalToDocument(p);
+    // Where on the handle it was grabbed, so the edge does not jump to the finger.
+    _handleGrab = finger == null ? 0 : edge - finger.dx;
+    _handleDrag.value = SelectionHandleDrag(end: anchor.type, x: edge, reach: _reachOf(anchor));
     setState(() => _draggingSelectionAnchor = anchor);
   }
 
   void _onSelectionHandlePanUpdate(PdfTextSelectionAnchor anchor, Offset _) {
-    if (_draggingSelectionAnchor != anchor) setState(() => _draggingSelectionAnchor = anchor);
+    _draggingSelectionAnchor = anchor;
+    final held = _handleDrag.value, p = _lastPointer;
+    final finger = held == null || p == null || !_viewer.isReady ? null : _viewer.globalToDocument(p);
+    if (held != null && finger != null) {
+      _handleDrag.value = SelectionHandleDrag(end: held.end, x: finger.dx + _handleGrab, reach: _reachOf(anchor));
+    }
   }
 
   void _onSelectionHandlePanEnd(PdfTextSelectionAnchor _) {
-    setState(() => _draggingSelectionAnchor = null);
+    // The outline and the handle glide back onto the snapped character.
+    _handleDrag.value = null;
+    final range = _selection.value;
+    setState(() {
+      _draggingSelectionAnchor = null;
+      if (range != null) _selectionDocRect = _selectionBounds(range);
+    });
   }
 
   void _warmIntermediateSelectionPages(int startPage, int endPage) {
@@ -778,8 +825,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         _loadingSelectionPages.remove(p);
         if (!mounted || !identical(doc, _document)) return;
         _selectionCachedPages[p] = text;
-        _selectionPagesRevision++;
-        if (_hasSelection) setState(() {});
+        _selectionPages.value++;
       }).catchError((Object _) {
         _loadingSelectionPages.remove(p);
       });
@@ -1400,7 +1446,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (popped, _) {
-        if (!popped) _handleBack();
+        // Every open reader stays mounted (and registered with the route);
+        // only the one on screen answers back.
+        if (!popped && widget.isActive) _handleBack();
       },
       child: CallbackShortcuts(
         bindings: widget.isActive ? _shortcuts : const {},
@@ -1586,6 +1634,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                   onMore: _showMoreMenu,
                   onDocuments: _showDocumentsMenu,
                   openCount: _app.openTabs.length,
+                  backLabel: '返回$_shellName',
                 ),
               ),
             ),
@@ -1673,7 +1722,6 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   Widget? _viewerWidget;
   Object? _viewerInputs;
-  int _selectionPagesRevision = 0;
 
   /// The PDF viewer, rebuilt only when something it shows changes. Most
   /// reader updates (a new mark, the selected annotation, tool options, the
@@ -1694,9 +1742,6 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       _app.prefs.mouseScrollSpeed,
       Theme.of(context),
       _text,
-      _selectionRange,
-      _draggingSelectionAnchor,
-      _selectionPagesRevision,
     );
     final cached = _viewerWidget;
     if (cached != null && inputs == _viewerInputs) return cached;
@@ -1749,9 +1794,11 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
             child: LiquidTextSelectionOverlay(
               viewer: _viewer,
               viewportSize: size,
-              selection: _selectionRange,
+              selection: _selection,
               darkPage: mode == ReadingColorMode.darkInvert,
-              draggingAnchor: _draggingSelectionAnchor,
+              drag: _handleDrag,
+              tracking: _pageTouched,
+              pages: _selectionPages,
               cachedPages: _selectionCachedPages,
             ),
           ),
@@ -1766,7 +1813,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
             _text = DocumentTextCache(document);
             _outline = null;
             _selectionCachedPages.clear();
-            _selectionPagesRevision++;
+            _selectionPages.value++;
             _loadingSelectionPages.clear();
             if(!_releasingPaper && !Motion.reduced(context)) {
               _paperIn.animateTo(.58,duration:const Duration(milliseconds:110),curve:Curves.easeOut);
@@ -1792,9 +1839,13 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           }
         },
         onGeneralTap: _onGeneralTap,
+        // pdfrx positions page overlays in viewport coordinates on every
+        // scroll frame. A repaint boundary per page makes that a move of a
+        // finished layer instead of repainting every mark on the page.
         pageOverlaysBuilder: (context, pageRect, page) => [
-          PageAnnotationLayer(
+          RepaintBoundary(
             key: ValueKey('ann_${page.pageNumber}'),
+            child: PageAnnotationLayer(
             pageNumber: page.pageNumber,
             pageSize: pageRect.size,
             controller: _c,
@@ -1803,6 +1854,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
             onCreateNote: (pg, at) => _createNote(pg, at),
             onCreateTextBox: (pg, at) => _createTextBox(pg, at),
             onOpenAnnotation: _editAnnotation,
+            ),
           ),
         ],
         loadingBannerBuilder: (context, downloaded, total) => const Center(child: MorphLoader(size: 56, contained: true)),
@@ -1816,9 +1868,15 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     );
     return Listener(onPointerDown: _pageDown, onPointerUp: _pageUp,
       onPointerMove: (e) {
+        // Seen before pdfrx's handle drag hears of the move.
+        _lastPointer = e.position;
         final pending = _pendingPreview;
         if (pending != null && (e.position - pending.origin).distance > kTouchSlop) _pendingPreview = null;
-      }, onPointerCancel: (e) { _pagePointers.remove(e.pointer); _pendingPreview = null; },
+      }, onPointerCancel: (e) {
+        _pagePointers.remove(e.pointer);
+        _pageTouched.value = _pagePointers.isNotEmpty;
+        _pendingPreview = null;
+      },
       child: Theme(
         // Hide pdfrx's flat per-fragment rects; LiquidTextSelectionOverlay draws
         // one unified Liquid Glass lens over all consecutive selected lines.

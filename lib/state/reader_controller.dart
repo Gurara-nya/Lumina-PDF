@@ -608,7 +608,7 @@ class ReaderController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _sidecarDebounce?.cancel();
-    if (_loaded) unawaited(storage.saveBundle(filePath, _bundle()));
+    if (_loaded) unawaited(storage.saveBundle(filePath, _bundle()).catchError((Object _) {}));
     super.dispose();
   }
 }

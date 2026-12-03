@@ -29,7 +29,8 @@ class ThumbnailService {
     if (!await src.exists()) return null;
     final stat = await src.stat();
     final dir = await _storage.subDir('thumbnails');
-    final name = '${StorageService.docKey(pdfPath).substring(0, 24)}_${page}_${width.round()}_${stat.modified.millisecondsSinceEpoch}.png';
+    final prefix = '${StorageService.docKey(pdfPath).substring(0, 24)}_${page}_${width.round()}_';
+    final name = '$prefix${stat.modified.millisecondsSinceEpoch}.png';
     final out = File(p.join(dir.path, name));
     if (await out.exists()) return out;
 
@@ -37,12 +38,25 @@ class ThumbnailService {
     final completer = Completer<File?>();
     _queue = _queue.then((_) async {
       try {
-        completer.complete(await _render(pdfPath, page, width, out));
+        final rendered = await _render(pdfPath, page, width, out);
+        completer.complete(rendered);
+        if (rendered != null) await _dropStale(dir, prefix, name);
       } catch (_) {
         completer.complete(null);
       }
     });
     return completer.future;
+  }
+
+  /// Writing marks into a PDF changes its date, and with it the cover's name:
+  /// the covers of its earlier versions would otherwise pile up.
+  Future<void> _dropStale(Directory dir, String prefix, String keep) async {
+    try {
+      await for (final e in dir.list()) {
+        final name = p.basename(e.path);
+        if (e is File && name.startsWith(prefix) && name != keep) await e.delete();
+      }
+    } catch (_) {}
   }
 
   Future<File?> _render(String pdfPath, int pageNumber, double width, File out) async {

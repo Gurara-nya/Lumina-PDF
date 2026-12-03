@@ -29,6 +29,7 @@ class ReaderTopBar extends StatelessWidget {
     required this.onDocuments,
     this.openCount = 1,
     this.companion = false,
+    this.backLabel = '返回书架',
   });
 
   final ReaderController controller;
@@ -43,6 +44,9 @@ class ReaderTopBar extends StatelessWidget {
   final GlassMenuOpener onDocuments;
   final int openCount;
   final bool companion;
+
+  /// Where the back button returns to, for its tooltip.
+  final String backLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -59,7 +63,7 @@ class ReaderTopBar extends StatelessWidget {
             if (limits.maxWidth < s * 4 + 38 && !searching) {
               return Row(
                 children: [
-                  GlassButton(icon: Icons.arrow_back_ios_new_rounded, size: s, tooltip: '返回书架', onPressed: onBack),
+                  GlassButton(icon: Icons.arrow_back_ios_new_rounded, size: s, tooltip: backLabel, onPressed: onBack),
                   const SizedBox(width: 4),
                   Expanded(
                     child: _TitleCapsule(controller: c, title: title, height: s, onTap: onJumpPage, scrolling: true),
@@ -76,7 +80,7 @@ class ReaderTopBar extends StatelessWidget {
             final left = GlassActionRow(
               size: s,
               items: [
-                GlassGroupItem(icon: Icons.arrow_back_ios_new_rounded, tooltip: '返回书架', onPressed: onBack),
+                GlassGroupItem(icon: Icons.arrow_back_ios_new_rounded, tooltip: backLabel, onPressed: onBack),
                 if (showPanelButton)
                   GlassGroupItem(
                     icon: c.panelOpen ? Icons.view_sidebar_rounded : Icons.view_sidebar_outlined,

@@ -114,13 +114,17 @@ class _PageAnnotationLayerState extends State<PageAnnotationLayer> {
         return Stack(
           clipBehavior: Clip.none,
           children: [
+            // The page's marks keep their own layer: a pin's bounce or the
+            // selection frame never repaints every stroke on the page.
             Positioned.fill(
               child: IgnorePointer(
-                child: CustomPaint(
-                  painter: _StoredAnnotationsPainter(
-                    annotations: anns,
-                    selectedId: selectedHere?.id,
-                    darkPage: widget.darkPage,
+                child: RepaintBoundary(
+                  child: CustomPaint(
+                    painter: _StoredAnnotationsPainter(
+                      annotations: anns,
+                      selectedId: selectedHere?.id,
+                      darkPage: widget.darkPage,
+                    ),
                   ),
                 ),
               ),

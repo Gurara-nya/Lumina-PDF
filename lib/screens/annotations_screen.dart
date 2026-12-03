@@ -70,11 +70,14 @@ class _AnnotationsScreenState extends State<AnnotationsScreen> {
   }
 
   Future<List<_DocumentMarks>> _load({bool keepOrder = false}) async {
-    final out = <_DocumentMarks>[];
-    for (final d in app.recentDocuments) {
-      final b = await app.storage.loadBundleOrNull(d.path);
-      if (b != null && b.annotations.isNotEmpty) out.add((d, b));
-    }
+    // Every document's sidecar is read at once (large ones decode in their
+    // own isolates) rather than one after another.
+    final docs = app.recentDocuments;
+    final bundles = await Future.wait([for (final d in docs) app.storage.loadBundleOrNull(d.path)]);
+    final out = <_DocumentMarks>[
+      for (var i = 0; i < docs.length; i++)
+        if (bundles[i] case final b? when b.annotations.isNotEmpty) (docs[i], b),
+    ];
     final order = _order;
     if (keepOrder && order != null) {
       // Opening a document moves it to the front of the library; here it

@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pdfrx/pdfrx.dart' hide PdfAnnotation;
 
@@ -297,14 +298,44 @@ Map<int, List<Rect>> extractSelectionDocumentRects({
   return out;
 }
 
+/// A selection handle held by a finger: the edge it is pulling, where the
+/// finger puts that edge (document x), and how far the drawn edge may run
+/// ahead of or behind the character it has snapped to (about one character).
+@immutable
+class SelectionHandleDrag {
+  const SelectionHandleDrag({required this.end, required this.x, required this.reach});
+
+  final PdfTextSelectionAnchorType end;
+  final double x;
+  final double reach;
+
+  /// Where an edge snapped at [edge] is drawn: following the finger, never
+  /// more than [reach] from the characters actually selected.
+  double follow(double edge) => x.clamp(edge - reach, edge + reach).toDouble();
+
+  @override
+  bool operator ==(Object other) => other is SelectionHandleDrag && other.end == end && other.x == x && other.reach == reach;
+
+  @override
+  int get hashCode => Object.hash(end, x, reach);
+}
+
 /// Paints the active PDF text selection the way the rest of Lumina marks
 /// selected text: the accent at [SelectionTint] strength, multiplied into
 /// light paper so ink keeps its full contrast (added onto night pages).
 ///
-/// Consecutive lines melt into one continuous body. While a handle moves the
-/// outline flows to its new shape on a short spring instead of jumping from
-/// character to character, and the colour pools slightly at the rim like a
-/// drop of ink held by surface tension. Nothing refracts or frosts the text.
+/// Consecutive lines melt into one continuous body, and the colour pools
+/// slightly at the rim like a drop of ink held by surface tension. Nothing
+/// refracts or frosts the text.
+///
+/// While a finger moves the selection the outline follows it every frame:
+/// the pulled edge tracks the finger between characters (the selection
+/// itself still snaps to them), with no easing to fall behind. Changes made
+/// without a finger, and the settle onto a character after release, flow on
+/// a short spring.
+///
+/// Everything it draws comes from listenables, so the selection repaints on
+/// its own without rebuilding the reader or the PDF viewer around it.
 class LiquidTextSelectionOverlay extends StatefulWidget {
   const LiquidTextSelectionOverlay({
     super.key,
@@ -312,15 +343,26 @@ class LiquidTextSelectionOverlay extends StatefulWidget {
     required this.viewportSize,
     required this.selection,
     required this.darkPage,
-    this.draggingAnchor,
+    this.drag,
+    this.tracking,
+    this.pages,
     this.cachedPages = const {},
   });
 
   final PdfViewerController viewer;
   final Size viewportSize;
-  final PdfTextSelectionRange? selection;
+  final ValueListenable<PdfTextSelectionRange?> selection;
   final bool darkPage;
-  final PdfTextSelectionAnchor? draggingAnchor;
+
+  /// The handle a finger is pulling, if any.
+  final ValueListenable<SelectionHandleDrag?>? drag;
+
+  /// True while a pointer is down on the page (selecting with a mouse or a
+  /// finger): the outline then keeps up with every change.
+  final ValueListenable<bool>? tracking;
+
+  /// Fires when [cachedPages] gains a page.
+  final Listenable? pages;
   final Map<int, PdfPageText> cachedPages;
 
   @override
@@ -329,11 +371,11 @@ class LiquidTextSelectionOverlay extends StatefulWidget {
 
 class _LiquidTextSelectionOverlayState extends State<LiquidTextSelectionOverlay>
     with SingleTickerProviderStateMixin {
-  static final _flow = SpringSpec.duration(160);
+  static final _flow = SpringSpec.duration(110);
 
   late final LiquidMotion _motion = LiquidMotion(vsync: this);
   late final SpringValue _presence = _motion.spring(
-    widget.selection != null ? 1 : 0,
+    widget.selection.value != null ? 1 : 0,
     spec: LiquidSprings.droplet,
     epsilon: 0.002,
   );
@@ -348,17 +390,29 @@ class _LiquidTextSelectionOverlayState extends State<LiquidTextSelectionOverlay>
   @override
   void initState() {
     super.initState();
-    if (widget.selection != null) {
-      _retainedSelection = widget.selection;
+    final selection = widget.selection.value;
+    if (selection != null) {
+      _retainedSelection = selection;
       _retainedPages = widget.cachedPages;
     }
+    widget.selection.addListener(_onSelection);
   }
 
   @override
   void didUpdateWidget(covariant LiquidTextSelectionOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.selection != null) {
-      _retainedSelection = widget.selection;
+    if (!identical(oldWidget.selection, widget.selection)) {
+      oldWidget.selection.removeListener(_onSelection);
+      widget.selection.addListener(_onSelection);
+      _onSelection();
+    }
+  }
+
+  void _onSelection() {
+    if (!mounted) return;
+    final selection = widget.selection.value;
+    if (selection != null) {
+      _retainedSelection = selection;
       _retainedPages = widget.cachedPages;
       if (_presence.target != 1) {
         // A fresh selection appears in place; only an existing one flows.
@@ -378,8 +432,35 @@ class _LiquidTextSelectionOverlayState extends State<LiquidTextSelectionOverlay>
 
   @override
   void dispose() {
+    widget.selection.removeListener(_onSelection);
     _motion.dispose();
     super.dispose();
+  }
+
+  /// Moves the edge the finger pulls to where the finger is, within reach of
+  /// the character it has snapped to.
+  static Map<int, List<Rect>> _followFinger(Map<int, List<Rect>> lines, SelectionHandleDrag drag) {
+    if (lines.isEmpty) return lines;
+    final pages = lines.keys.toList()..sort();
+    final first = lines[pages.first]!, last = lines[pages.last]!;
+    if (first.isEmpty || last.isEmpty) return lines;
+    final start = first.first, end = last.last;
+    // The pulled edge: the end it was grabbed by, unless the finger has
+    // carried it past the other end (the handles then swap roles).
+    var pullsEnd = drag.end == PdfTextSelectionAnchorType.b;
+    final nearEnd = (drag.x - end.right).abs() <= drag.reach * 2;
+    final nearStart = (drag.x - start.left).abs() <= drag.reach * 2;
+    if (pullsEnd && !nearEnd && nearStart) pullsEnd = false;
+    if (!pullsEnd && !nearStart && nearEnd) pullsEnd = true;
+    if (pullsEnd ? !nearEnd : !nearStart) return lines;
+    final page = pullsEnd ? pages.last : pages.first;
+    final rows = List.of(lines[page]!);
+    if (pullsEnd) {
+      rows[rows.length - 1] = Rect.fromLTRB(end.left, end.top, math.max(end.left + 1, drag.follow(end.right)), end.bottom);
+    } else {
+      rows[0] = Rect.fromLTRB(math.min(start.right - 1, drag.follow(start.left)), start.top, start.right, start.bottom);
+    }
+    return {...lines, page: rows};
   }
 
   Map<int, List<Rect>> _shown() {
@@ -407,11 +488,12 @@ class _LiquidTextSelectionOverlayState extends State<LiquidTextSelectionOverlay>
       a.length == b.length && a.entries.every((e) => b[e.key]?.length == e.value.length);
 
   /// Starts flowing towards [next] from wherever the outline is drawn now.
-  /// Line count changes (the selection crossed a line) snap, like the text.
-  void _retarget(Map<int, List<Rect>> next) {
+  /// Line count changes (the selection crossed a line) snap, like the text,
+  /// and so does everything while a finger is moving the selection.
+  void _retarget(Map<int, List<Rect>> next, {required bool live}) {
     if (_sameLines(next, _to)) return;
     final current = _shown();
-    final flows = current.isNotEmpty && _sameShape(current, next) && !Motion.reduced(context);
+    final flows = !live && current.isNotEmpty && _sameShape(current, next) && !Motion.reduced(context);
     _from = flows ? current : const {};
     _to = next;
     if (flows) {
@@ -430,12 +512,20 @@ class _LiquidTextSelectionOverlayState extends State<LiquidTextSelectionOverlay>
     final viewBounds = (Offset.zero & widget.viewportSize).inflate(48);
     return IgnorePointer(
       child: AnimatedBuilder(
-        animation: Listenable.merge([widget.viewer, _motion]),
+        animation: Listenable.merge([
+          widget.viewer,
+          _motion,
+          widget.selection,
+          ?widget.drag,
+          ?widget.tracking,
+          ?widget.pages,
+        ]),
         builder: (context, _) {
           final t = _presence.value.clamp(0.0, 1.0);
-          final range = widget.selection ?? _retainedSelection;
+          final selection = widget.selection.value;
+          final range = selection ?? _retainedSelection;
           if (range == null || t <= 0.01 || !widget.viewer.isReady) {
-            if (widget.selection == null && t <= 0.01) {
+            if (selection == null && t <= 0.01) {
               _retainedSelection = null;
               _from = _to = const {};
             }
@@ -445,9 +535,12 @@ class _LiquidTextSelectionOverlayState extends State<LiquidTextSelectionOverlay>
           final docByPage = extractSelectionDocumentRects(
             range: range,
             viewer: widget.viewer,
-            cachedPages: widget.selection != null ? widget.cachedPages : _retainedPages,
+            cachedPages: selection != null ? widget.cachedPages : _retainedPages,
           );
-          _retarget({for (final e in docByPage.entries) e.key: mergeSelectionLines(e.value)});
+          var lines = {for (final e in docByPage.entries) e.key: mergeSelectionLines(e.value)};
+          final drag = selection == null ? null : widget.drag?.value;
+          if (drag != null) lines = _followFinger(lines, drag);
+          _retarget(lines, live: drag != null || (widget.tracking?.value ?? false));
           final shown = _shown();
           if (shown.isEmpty) return const SizedBox.shrink();
 
@@ -571,7 +664,40 @@ Offset calcLiquidSelectionHandleOffset(
 /// A selection handle in the accent: a caret stem capped with a knob. Grabbed,
 /// the knob swells into a drop with a soft halo, the same response a pressed
 /// switch or slider thumb gives.
+///
+/// A held handle follows [drag] along the line every frame, as the outline
+/// does, and glides back onto its character when released.
 Widget buildLiquidSelectionHandle(
+  BuildContext context,
+  PdfTextSelectionAnchor anchor,
+  PdfViewerTextSelectionAnchorHandleState state,
+  PdfViewerController viewer, {
+  ValueListenable<SelectionHandleDrag?>? drag,
+}) {
+  final handle = _selectionHandle(context, anchor, state, viewer);
+  final horizontal = anchor.direction == PdfTextDirection.ltr;
+  if (drag == null || !horizontal) return handle;
+  final isStart = anchor.type == PdfTextSelectionAnchorType.a;
+  final edge = isStart ? anchor.rect.left : anchor.rect.right;
+  return ValueListenableBuilder<SelectionHandleDrag?>(
+    valueListenable: drag,
+    child: handle,
+    builder: (context, d, child) {
+      final held = d != null && d.end == anchor.type && state == PdfViewerTextSelectionAnchorHandleState.dragging;
+      final zoom = viewer.isReady ? viewer.currentZoom : 1.0;
+      final dx = held ? (d.follow(edge) - edge) * zoom : 0.0;
+      return TweenAnimationBuilder<double>(
+        tween: Tween(end: dx),
+        duration: held || Motion.reduced(context) ? Duration.zero : const Duration(milliseconds: 120),
+        curve: Curves.easeOutCubic,
+        child: child,
+        builder: (context, x, child) => Transform.translate(offset: Offset(x, 0), child: child),
+      );
+    },
+  );
+}
+
+Widget _selectionHandle(
   BuildContext context,
   PdfTextSelectionAnchor anchor,
   PdfViewerTextSelectionAnchorHandleState state,
