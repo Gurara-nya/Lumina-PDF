@@ -21,6 +21,7 @@ import '../models/document_session.dart';
 import '../models/preferences.dart';
 import '../services/storage_service.dart';
 import '../state/app_controller.dart';
+import '../widgets/reader/liquid_text_selection.dart';
 import '../widgets/reader/reader_chrome.dart';
 import '../widgets/reader/text_actions.dart';
 
@@ -285,6 +286,69 @@ Future<void> main() async {
     await _delay(400);
     final second = full.indexOf('Liquid glass', start);
     final word = full.indexOf('feel like part', second);
+
+    // A real mouse drag over two lines. pdfrx reports a selection only once
+    // it has stood still for 300 ms: the outline must follow the mouse anyway,
+    // and the toolbar waits for the button's release.
+    {
+      Rect? outline() {
+        for (final e in _elements(root)) {
+          final w = e.widget;
+          if (w is! CustomPaint || w.painter.runtimeType.toString() != '_SelectionPainter') continue;
+          final contours = ((w.painter as dynamic).contours as List).cast<ContinuousSelectionContour>();
+          return contours.isEmpty ? null : contours.map((c) => c.bounds).reduce((a, b) => a.expandToInclude(b));
+        }
+        return null;
+      }
+
+      bool toolbarShown() =>
+          _elements(root).any((e) => e.widget is AnimatedFloatingToolbar && (e.widget as AnimatedFloatingToolbar).visible);
+      void send(PointerEvent event) => GestureBinding.instance.handlePointerEvent(event);
+
+      const mouse = 6;
+      final id = ++pointer;
+      final from = globalOfChar(word);
+      final to = globalOfChar(full.indexOf('every other control', word) + 5);
+      send(PointerAddedEvent(device: mouse, position: from, kind: PointerDeviceKind.mouse));
+      send(PointerHoverEvent(device: mouse, position: from, kind: PointerDeviceKind.mouse));
+      await _delay(80);
+      send(PointerDownEvent(pointer: id, device: mouse, position: from, kind: PointerDeviceKind.mouse, buttons: kPrimaryButton));
+      const steps = 14;
+      var last = from;
+      for (var s = 1; s <= steps; s++) {
+        final at = Offset.lerp(from, to, s / steps)!;
+        send(
+          PointerMoveEvent(
+            pointer: id,
+            device: mouse,
+            position: at,
+            delta: at - last,
+            kind: PointerDeviceKind.mouse,
+            buttons: kPrimaryButton,
+          ),
+        );
+        last = at;
+        await _delay(16);
+      }
+      await WidgetsBinding.instance.endOfFrame;
+      final held = outline();
+      final mouseAt = pdf.documentToLocal(pdf.globalToDocument(to)!);
+      debugPrint(
+        'READER_SHOTS mouse drag held: outline $held reaches the mouse ${held?.inflate(6).contains(mouseAt)}, '
+        'toolbar ${toolbarShown()}, selected "${pdf.textSelectionDelegate.selectedTextIfLoaded}"',
+      );
+      if (held == null || !held.inflate(6).contains(mouseAt)) throw StateError('The outline did not follow the mouse');
+      if (toolbarShown()) throw StateError('The toolbar showed while the mouse was held');
+      await snapshot('03a-mouse-drag-held');
+      send(PointerUpEvent(pointer: id, device: mouse, position: to, kind: PointerDeviceKind.mouse));
+      await _delay(120);
+      debugPrint('READER_SHOTS mouse drag released: toolbar ${toolbarShown()}');
+      if (!toolbarShown()) throw StateError('No toolbar right after the release');
+      await snapshot('03a-mouse-drag-released');
+      send(PointerRemovedEvent(device: mouse, position: to, kind: PointerDeviceKind.mouse));
+      await pdf.textSelectionDelegate.clearTextSelection();
+      await _delay(500);
+    }
     final id = ++pointer;
     final mouseAt = globalOfChar(word);
     GestureBinding.instance.handlePointerEvent(PointerAddedEvent(pointer: id, position: mouseAt));

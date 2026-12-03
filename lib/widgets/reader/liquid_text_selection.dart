@@ -241,15 +241,29 @@ Path _buildFilletedBlockPath(List<Rect> bands, double maxRadius) {
   return path;
 }
 
+/// The selection the viewer holds right now, or null.
+///
+/// pdfrx reports a change through `onTextSelectionChange` only once the
+/// selection has stood still for 300 ms, far too late to draw from while a
+/// mouse or a handle is moving it. It rebuilds its overlays and selection
+/// widgets on every change, though, so anything built there reads this.
+PdfTextSelectionRange? liveTextSelection(PdfViewerController viewer) {
+  if (!viewer.isReady) return null;
+  final selection = viewer.textSelectionDelegate;
+  return selection.hasSelectedText ? selection.textSelectionPointRange : null;
+}
+
 /// Extracts document-space line rects for every page spanned by [range].
 ///
 /// The start and end pages are computed synchronously from the already loaded
-/// [PdfPageText] inside [range]; intermediate pages use [cachedPages] when
-/// available.
+/// [PdfPageText] inside [range]; intermediate pages use [cachedPages], or the
+/// text the viewer has loaded to paint them. Given [within] (document
+/// coordinates), intermediate pages outside it are left out.
 Map<int, List<Rect>> extractSelectionDocumentRects({
   required PdfTextSelectionRange range,
   required PdfViewerController viewer,
   Map<int, PdfPageText> cachedPages = const {},
+  Rect? within,
 }) {
   if (!viewer.isReady || !range.start.isValid || !range.end.isValid) return const {};
   final doc = viewer.document;
@@ -276,7 +290,8 @@ Map<int, List<Rect>> extractSelectionDocumentRects({
       charStart = 0;
       charEnd = range.end.index + 1;
     } else {
-      pageText = cachedPages[pageNum];
+      if (within != null && !layouts[pageNum - 1].overlaps(within)) continue;
+      pageText = cachedPages[pageNum] ?? PdfPageTextCache.forDocument(doc).get(pageNum);
       if (pageText == null) continue;
       charStart = 0;
       charEnd = pageText.charRects.length;
@@ -328,20 +343,21 @@ class SelectionHandleDrag {
 /// slightly at the rim like a drop of ink held by surface tension. Nothing
 /// refracts or frosts the text.
 ///
-/// While a finger moves the selection the outline follows it every frame:
-/// the pulled edge tracks the finger between characters (the selection
-/// itself still snaps to them), with no easing to fall behind. Changes made
-/// without a finger, and the settle onto a character after release, flow on
-/// a short spring.
+/// While a mouse or a finger moves the selection the outline follows it
+/// every frame: a pulled handle's edge tracks the finger between characters
+/// (the selection itself still snaps to them), with no easing to fall
+/// behind. Changes made without a pointer, and the settle onto a character
+/// after release, flow on a short spring.
 ///
-/// Everything it draws comes from listenables, so the selection repaints on
-/// its own without rebuilding the reader or the PDF viewer around it.
+/// It draws the selection the viewer holds at that moment
+/// ([liveTextSelection]); built by the viewer's overlay builder, it is
+/// rebuilt on every change. The rest comes from listenables, so the
+/// selection repaints on its own without rebuilding the reader around it.
 class LiquidTextSelectionOverlay extends StatefulWidget {
   const LiquidTextSelectionOverlay({
     super.key,
     required this.viewer,
     required this.viewportSize,
-    required this.selection,
     required this.darkPage,
     this.drag,
     this.tracking,
@@ -351,7 +367,6 @@ class LiquidTextSelectionOverlay extends StatefulWidget {
 
   final PdfViewerController viewer;
   final Size viewportSize;
-  final ValueListenable<PdfTextSelectionRange?> selection;
   final bool darkPage;
 
   /// The handle a finger is pulling, if any.
@@ -374,11 +389,7 @@ class _LiquidTextSelectionOverlayState extends State<LiquidTextSelectionOverlay>
   static final _flow = SpringSpec.duration(110);
 
   late final LiquidMotion _motion = LiquidMotion(vsync: this);
-  late final SpringValue _presence = _motion.spring(
-    widget.selection.value != null ? 1 : 0,
-    spec: LiquidSprings.droplet,
-    epsilon: 0.002,
-  );
+  late final SpringValue _presence;
 
   /// Progress from [_from] to [_to], both in document coordinates so the
   /// flow never lags behind scrolling or zooming.
@@ -386,53 +397,56 @@ class _LiquidTextSelectionOverlayState extends State<LiquidTextSelectionOverlay>
   Map<int, List<Rect>> _from = const {}, _to = const {};
   PdfTextSelectionRange? _retainedSelection;
   Map<int, PdfPageText> _retainedPages = const {};
+  late Listenable _changes;
 
   @override
   void initState() {
     super.initState();
-    final selection = widget.selection.value;
+    final selection = liveTextSelection(widget.viewer);
+    _presence = _motion.spring(selection != null ? 1 : 0, spec: LiquidSprings.droplet, epsilon: 0.002);
     if (selection != null) {
       _retainedSelection = selection;
       _retainedPages = widget.cachedPages;
     }
-    widget.selection.addListener(_onSelection);
+    _changes = _listen();
   }
+
+  Listenable _listen() => Listenable.merge([widget.viewer, _motion, ?widget.drag, ?widget.tracking, ?widget.pages]);
 
   @override
   void didUpdateWidget(covariant LiquidTextSelectionOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.selection, widget.selection)) {
-      oldWidget.selection.removeListener(_onSelection);
-      widget.selection.addListener(_onSelection);
-      _onSelection();
+    if (oldWidget.viewer != widget.viewer ||
+        oldWidget.drag != widget.drag ||
+        oldWidget.tracking != widget.tracking ||
+        oldWidget.pages != widget.pages) {
+      _changes = _listen();
     }
   }
 
-  void _onSelection() {
-    if (!mounted) return;
-    final selection = widget.selection.value;
+  /// Fades the outline in when a selection appears and out once it is gone.
+  /// Runs while building, so it only retargets springs and starts the ticker.
+  void _track(PdfTextSelectionRange? selection, BuildContext context) {
     if (selection != null) {
       _retainedSelection = selection;
       _retainedPages = widget.cachedPages;
-      if (_presence.target != 1) {
-        // A fresh selection appears in place; only an existing one flows.
-        if (_presence.value < 0.05) _to = _from = const {};
-        _presence.animateTo(1, LiquidSprings.droplet);
-        _motion
-          ..reduceMotion = Motion.reduced(context)
-          ..kick();
-      }
-    } else if (_presence.target != 0) {
+      if (_presence.target == 1) return;
+      // A fresh selection appears in place; only an existing one flows.
+      if (_presence.value < 0.05) _to = _from = const {};
+      _presence.animateTo(1, LiquidSprings.droplet);
+    } else {
+      if (_presence.target == 0) return;
       _presence.animateTo(0, SpringSpec.duration(190));
-      _motion
-        ..reduceMotion = Motion.reduced(context)
-        ..kick();
+    }
+    if (Motion.reduced(context)) {
+      _presence.jumpTo(_presence.target);
+    } else {
+      _motion.kick();
     }
   }
 
   @override
   void dispose() {
-    widget.selection.removeListener(_onSelection);
     _motion.dispose();
     super.dispose();
   }
@@ -512,17 +526,11 @@ class _LiquidTextSelectionOverlayState extends State<LiquidTextSelectionOverlay>
     final viewBounds = (Offset.zero & widget.viewportSize).inflate(48);
     return IgnorePointer(
       child: AnimatedBuilder(
-        animation: Listenable.merge([
-          widget.viewer,
-          _motion,
-          widget.selection,
-          ?widget.drag,
-          ?widget.tracking,
-          ?widget.pages,
-        ]),
+        animation: _changes,
         builder: (context, _) {
+          final selection = liveTextSelection(widget.viewer);
+          _track(selection, context);
           final t = _presence.value.clamp(0.0, 1.0);
-          final selection = widget.selection.value;
           final range = selection ?? _retainedSelection;
           if (range == null || t <= 0.01 || !widget.viewer.isReady) {
             if (selection == null && t <= 0.01) {
@@ -536,6 +544,11 @@ class _LiquidTextSelectionOverlayState extends State<LiquidTextSelectionOverlay>
             range: range,
             viewer: widget.viewer,
             cachedPages: selection != null ? widget.cachedPages : _retainedPages,
+            // Whole pages selected in between are drawn only where they show.
+            within: Rect.fromPoints(
+              widget.viewer.localToDocument(viewBounds.topLeft),
+              widget.viewer.localToDocument(viewBounds.bottomRight),
+            ),
           );
           var lines = {for (final e in docByPage.entries) e.key: mergeSelectionLines(e.value)};
           final drag = selection == null ? null : widget.drag?.value;

@@ -380,6 +380,45 @@ Future<void> main() async {
         await _delay(400);
       }
 
+      // Selecting with the mouse along a line, then down a few lines: the
+      // outline is redrawn on every move.
+      {
+        const mouse = 9;
+        final start = globalOfChar(nth('Liquid glass', 1) + 1);
+        GestureBinding.instance.handlePointerEvent(PointerAddedEvent(device: mouse, position: start, kind: PointerDeviceKind.mouse));
+        GestureBinding.instance.handlePointerEvent(PointerHoverEvent(device: mouse, position: start, kind: PointerDeviceKind.mouse));
+        await _delay(100);
+        var last = start;
+        await measure('$name mouse selection drag', () async {
+          final drag = ++pointer;
+          GestureBinding.instance.handlePointerEvent(
+            PointerDownEvent(pointer: drag, device: mouse, position: start, kind: PointerDeviceKind.mouse, buttons: kPrimaryButton),
+          );
+          for (var k = 1; k <= 90; k++) {
+            await _delay(8);
+            final next = start + Offset(k * 4.0, k > 50 ? (k - 50) * 2.0 : 0);
+            GestureBinding.instance.handlePointerEvent(
+              PointerMoveEvent(
+                pointer: drag,
+                device: mouse,
+                position: next,
+                delta: next - last,
+                kind: PointerDeviceKind.mouse,
+                buttons: kPrimaryButton,
+              ),
+            );
+            last = next;
+          }
+          GestureBinding.instance.handlePointerEvent(
+            PointerUpEvent(pointer: drag, device: mouse, position: last, kind: PointerDeviceKind.mouse),
+          );
+        }, settleMs: 500);
+        if (!pdf.textSelectionDelegate.hasSelectedText) throw StateError('The mouse drag selected nothing');
+        GestureBinding.instance.handlePointerEvent(PointerRemovedEvent(device: mouse, position: last, kind: PointerDeviceKind.mouse));
+        await pdf.textSelectionDelegate.clearTextSelection();
+        await _delay(400);
+      }
+
       // Opening and closing the more menu: the button turns into the menu.
       {
         final more = _elements(root).firstWhere(

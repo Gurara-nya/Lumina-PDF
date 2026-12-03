@@ -137,14 +137,18 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   bool _jumpedInitial = false;
 
   bool _hasSelection = false, _applyingSelection = false;
+
+  /// A mouse or pen button held on the page, perhaps selecting: the
+  /// selection's toolbar waits for its release.
+  bool _pointerSelecting = false;
   Rect? _selectionDocRect;
   PdfTextSelectionAnchor? _draggingSelectionAnchor;
   final Map<int, PdfPageText> _selectionCachedPages = {};
 
-  // The selection as its outline, the loupe and the handles draw it. They
-  // listen to these themselves, so following a finger repaints them alone,
-  // never the reader or the PDF viewer.
-  final _selection = ValueNotifier<PdfTextSelectionRange?>(null);
+  // Besides the selection itself (read from the viewer as it changes), what
+  // its outline, the loupe and the handles follow. They listen to these
+  // themselves, so following a finger repaints them alone, never the reader
+  // or the PDF viewer.
   final _handleDrag = ValueNotifier<SelectionHandleDrag?>(null);
   final _pageTouched = ValueNotifier<bool>(false);
   final _selectionPages = ValueNotifier<int>(0);
@@ -278,7 +282,6 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _viewer.removeListener(_onViewerChanged);
     _viewer.visibleRenderState.removeListener(_onFirstPaint);
     _searcher.dispose();
-    _selection.dispose();
     _handleDrag.dispose();
     _pageTouched.dispose();
     _selectionPages.dispose();
@@ -597,6 +600,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _pageTouched.value = true;
     _handledPreviewTap = null;
     _pendingPreview = null;
+    if (e.kind != PointerDeviceKind.touch && e.buttons == kPrimaryButton && _c.activeTool.isBrowse && !_pointerSelecting) {
+      setState(() => _pointerSelecting = true);
+    }
     if (_pagePointers.length != 1 ||
         e.buttons != kPrimaryButton ||
         !_c.activeTool.isBrowse ||
@@ -614,6 +620,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   void _pageUp(PointerUpEvent e) {
     _pagePointers.remove(e.pointer);
     _pageTouched.value = _pagePointers.isNotEmpty;
+    _settleSelection();
     final pending = _pendingPreview;
     _pendingPreview = null;
     if (pending == null ||
@@ -659,11 +666,14 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   Future<void> _showContextMenu(Offset local) async {
     final global = _viewer.localToGlobal(local) ?? local;
+    // Asked of the viewer: a selection made a moment ago may not have been
+    // reported yet.
+    final selected = liveTextSelection(_viewer) != null;
     final v = await showGlassMenu<String>(
       context: context,
       anchor: Rect.fromCenter(center: global, width: 2, height: 2),
       entries: [
-        if (_hasSelection) ...[
+        if (selected) ...[
           for (final a in TextAction.values) MenuItem(value: a.name, label: a.label, icon: a.icon),
           const MenuItem(value: 'copy', label: '复制文字', icon: Icons.copy_rounded, shortcut: 'Ctrl+C'),
           const MenuDivider(),
@@ -687,12 +697,25 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   // ------------------------------------------------------- text selection
 
+  /// pdfrx reports a changed selection only once it has stood still for
+  /// 300 ms. When the pointer lifts, the toolbar and the shortcuts should not
+  /// wait that long: pdfrx hears of the release right after this listener,
+  /// so the selection is read as soon as it has.
+  void _settleSelection() {
+    scheduleMicrotask(() {
+      if (!mounted) return;
+      if (_pointerSelecting && _pagePointers.isEmpty) setState(() => _pointerSelecting = false);
+      if (_viewer.isReady) _onTextSelectionChanged(_viewer.textSelectionDelegate);
+    });
+  }
+
+  /// Keeps the toolbar, the shortcuts and the back button in step with the
+  /// selection. The outline, loupe and handles read it from the viewer
+  /// themselves, every frame it changes.
   void _onTextSelectionChanged(PdfTextSelection selection) {
     if (!mounted) return;
     final range = selection.textSelectionPointRange;
     final has = selection.hasSelectedText && range != null && _viewer.isReady;
-    // The outline, loupe and handles redraw from this on their own.
-    _selection.value = has ? range : null;
     Rect? bounds;
     if (has) {
       if (range.start.isValid && range.end.isValid && range.start.text.pageNumber != range.end.text.pageNumber) {
@@ -764,8 +787,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     position,
     darkPage: _c.readingColorMode == ReadingColorMode.darkInvert,
     selection: () {
-      final range = _selection.value;
-      if (range == null || !_viewer.isReady) return const [];
+      final range = liveTextSelection(_viewer);
+      if (range == null) return const [];
       final page = anchor.page.pageNumber;
       final rects = extractSelectionDocumentRects(
         range: range,
@@ -803,7 +826,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   void _onSelectionHandlePanEnd(PdfTextSelectionAnchor _) {
     // The outline and the handle glide back onto the snapped character.
     _handleDrag.value = null;
-    final range = _selection.value;
+    final range = liveTextSelection(_viewer);
     setState(() {
       _draggingSelectionAnchor = null;
       if (range != null) _selectionDocRect = _selectionBounds(range);
@@ -1794,7 +1817,6 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
             child: LiquidTextSelectionOverlay(
               viewer: _viewer,
               viewportSize: size,
-              selection: _selection,
               darkPage: mode == ReadingColorMode.darkInvert,
               drag: _handleDrag,
               tracking: _pageTouched,
@@ -1876,6 +1898,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         _pagePointers.remove(e.pointer);
         _pageTouched.value = _pagePointers.isNotEmpty;
         _pendingPreview = null;
+        _settleSelection();
       },
       child: Theme(
         // Hide pdfrx's flat per-fragment rects; LiquidTextSelectionOverlay draws
@@ -1937,7 +1960,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   List<Widget> _buildFloatingPills(BuildContext context) {
     final selected = _c.selectedAnnotation;
     final selection = _selectionDocRect;
-    final wantsSelectionPill = selected == null && _hasSelection && selection != null && _draggingSelectionAnchor == null;
+    final wantsSelectionPill =
+        selected == null && _hasSelection && selection != null && _draggingSelectionAnchor == null && !_pointerSelecting;
     final wantsVisible = selected != null || wantsSelectionPill;
     final Widget? popup = !wantsVisible
         ? null
