@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:uuid/uuid.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
@@ -19,6 +20,8 @@ class PreparedDocument {
     required this.embedded,
     required this.fileSize,
     this.error,
+    this.reconstructed = false,
+    this.sourceSignature,
   });
 
   /// The user's file — the one annotations are written into.
@@ -33,16 +36,27 @@ class PreparedDocument {
 
   /// Set when the PDF structure could not be read (it still renders).
   final Object? error;
+  final bool reconstructed;
+  final String? sourceSignature;
 
-  bool get canWriteAnnotations => error == null && !embedded.encrypted;
+  bool get canWriteAnnotations => !reconstructed && !embedded.reconstructed && error == null && !embedded.encrypted;
 }
 
 class SaveOutcome {
-  const SaveOutcome({required this.path, required this.hash, required this.bytesWritten});
+  const SaveOutcome({required this.path, required this.hash, required this.bytesWritten, this.sourceSignature});
 
   final String path;
   final String? hash;
   final int bytesWritten;
+  final String? sourceSignature;
+}
+
+class ExternalFileModifiedException implements Exception {
+  const ExternalFileModifiedException(this.path);
+  final String path;
+
+  @override
+  String toString() => '原 PDF 已被外部修改、移动或删除，请重新打开或另存副本：$path';
 }
 
 /// File-level operations: preparing render copies, writing annotations into
@@ -130,7 +144,13 @@ class DocumentFileService {
   }
 
   static PreparedDocument _prepareSnapshot(String sourcePath, String renderPath) {
-    final bytes = File(sourcePath).readAsBytesSync();
+    final source = File(sourcePath);
+    final stat = source.statSync();
+    final copyFirst = stat.size > 16 * 1024 * 1024;
+    final renderFile = File(renderPath);
+    if (copyFirst) source.copySync(renderPath);
+    final bytes = (copyFirst ? renderFile : source).readAsBytesSync();
+    final signature = _signature(stat, sha256.convert(bytes));
     var embedded = EmbeddedAnnotations.empty;
     var render = bytes;
     String? error;
@@ -139,11 +159,13 @@ class DocumentFileService {
     } catch (e) {
       error = e.toString(); // PDFium may still be able to read the original bytes.
     }
-    File(renderPath).writeAsBytesSync(render);
+    if (!copyFirst || !identical(bytes, render)) renderFile.writeAsBytesSync(render);
     return PreparedDocument(
       sourcePath: sourcePath,
       renderPath: renderPath,
-      embedded: embedded,
+      embedded: embedded.withSourceSignature(signature),
+      reconstructed: embedded.reconstructed,
+      sourceSignature: signature,
       fileSize: bytes.length,
       error: error,
     );
@@ -163,18 +185,12 @@ class DocumentFileService {
     List<PdfAnnotation> annotations, {
     required String author,
     Map<String, String> quotes = const {},
-  }) async {
-    final bytes = await File(path).readAsBytes();
-    final out = await Isolate.run(() {
-      return PdfAnnotationIO.write(
-        bytes,
-        annotations,
-        options: AnnotationWriteOptions(author: author, quoteResolver: (a) => quotes[a.id] ?? ''),
-      );
-    });
-    await _atomicWrite(path, out);
-    final hash = await Isolate.run(() => PdfAnnotationIO.scan(out).hash);
-    return SaveOutcome(path: path, hash: hash, bytesWritten: out.length);
+    String? expectedSourceSignature,
+  }) {
+    final marks = List<PdfAnnotation>.of(annotations);
+    return _serialized(path, () => Isolate.run(() => _updateFile(
+      path, expectedSourceSignature, marks, author, quotes,
+    )));
   }
 
   /// Builds an annotated copy and lets the user choose where to save it.
@@ -204,32 +220,74 @@ class DocumentFileService {
   }
 
   /// Removes every annotation Lumina wrote into [path].
-  Future<void> revert(String path) async {
-    final bytes = await File(path).readAsBytes();
-    final out = await Isolate.run(() => PdfAnnotationIO.removeLumina(bytes));
-    if (out.length == bytes.length && _same(out, bytes)) return;
-    await _atomicWrite(path, out);
+  Future<void> revert(String path, {String? expectedSourceSignature}) async {
+    await revertWithSignature(path, expectedSourceSignature: expectedSourceSignature);
   }
 
-  static bool _same(Uint8List a, Uint8List b) {
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if (a[i] != b[i]) return false;
+  Future<String?> revertWithSignature(String path, {String? expectedSourceSignature}) async {
+    final outcome = await _serialized(path, () => Isolate.run(() => _updateFile(
+      path, expectedSourceSignature, null, '', const {},
+    )));
+    return outcome.sourceSignature;
+  }
+
+  static final _pendingWrites = <String, Future<void>>{};
+
+  Future<SaveOutcome> _serialized(String path, Future<SaveOutcome> Function() task) {
+    final normalized = p.normalize(p.absolute(path));
+    final key = Platform.isWindows ? normalized.toLowerCase() : normalized;
+    final result = (_pendingWrites[key] ?? Future<void>.value()).then((_) => task());
+    final tail = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    _pendingWrites[key] = tail;
+    tail.then((_) {
+      if (identical(_pendingWrites[key], tail)) _pendingWrites.remove(key);
+    });
+    return result;
+  }
+
+  static String _signature(FileStat stat, Digest digest) =>
+      '${stat.size}:${stat.modified.microsecondsSinceEpoch}:$digest';
+
+  static Future<SaveOutcome> _updateFile(
+    String path, String? expected, List<PdfAnnotation>? marks, String author, Map<String, String> quotes,
+  ) async {
+    final source = File(path);
+    final stat = source.statSync();
+    if (expected != null && stat.type != FileSystemEntityType.file) throw ExternalFileModifiedException(path);
+    final bytes = source.readAsBytesSync();
+    final originalSignature = _signature(stat, sha256.convert(bytes));
+    if (expected != null && originalSignature != expected) throw ExternalFileModifiedException(path);
+    final result = marks == null
+        ? (bytes: PdfAnnotationIO.removeLumina(bytes), hash: null)
+        : PdfAnnotationIO.writeWithHash(bytes, marks, options: AnnotationWriteOptions(
+            author: author, quoteResolver: (a) => quotes[a.id] ?? '',
+          ));
+    if (identical(result.bytes, bytes)) {
+      return SaveOutcome(path: path, hash: result.hash, bytesWritten: 0, sourceSignature: originalSignature);
     }
-    return true;
-  }
-
-  Future<void> _atomicWrite(String path, Uint8List bytes) async {
-    final tmp = File('$path.lumina-tmp');
-    await tmp.writeAsBytes(bytes, flush: true);
+    final tmp = File('$path.${const Uuid().v4()}.lumina-tmp');
+    tmp.createSync(exclusive: true);
     try {
-      await tmp.rename(path);
-    } on FileSystemException {
-      // Some file systems refuse to replace; fall back to an in-place write.
-      await File(path).writeAsBytes(bytes, flush: true);
-      try {
-        await tmp.delete();
-      } catch (_) {}
+      tmp.writeAsBytesSync(result.bytes, flush: true);
+      final nextSignature = _signature(tmp.statSync(), sha256.convert(result.bytes));
+      for (var attempt = 0; ; attempt++) {
+        final current = source.statSync();
+        if (current.type != FileSystemEntityType.file || current.size != stat.size || current.modified != stat.modified ||
+            _signature(current, await sha256.bind(source.openRead()).first) != originalSignature) {
+          throw ExternalFileModifiedException(path);
+        }
+        try {
+          tmp.renameSync(path);
+          break;
+        } on FileSystemException catch (error) {
+          final transient = Platform.isWindows && const {5, 32, 33}.contains(error.osError?.errorCode);
+          if (!transient || attempt >= 2) rethrow;
+          await Future<void>.delayed(Duration(milliseconds: 40 * (attempt + 1)));
+        }
+      }
+      return SaveOutcome(path: path, hash: result.hash, bytesWritten: result.bytes.length, sourceSignature: nextSignature);
+    } finally {
+      if (tmp.existsSync()) tmp.deleteSync();
     }
   }
 

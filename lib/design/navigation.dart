@@ -67,7 +67,9 @@ class _LiquidSelectorState extends State<LiquidSelector> with SingleTickerProvid
   late final SpringValue _lift = _m.spring(0, spec: LiquidSprings.lift);
   late final SpringValue _jelly = _m.spring(0, spec: LiquidSprings.jelly);
   late final SpringValue _glow = _m.spring(0, spec: LiquidSprings.glowIn);
-  late final SpringValue _hover = _m.spring(0, spec: LiquidSprings.hover);
+
+  /// The hover platter, in options: it glides from option to option.
+  late final GlidingHighlight _hover = GlidingHighlight(_m, epsilon: 0.001);
   bool _dragging = false;
   double _dragX = 0;
   Offset? _touch;
@@ -88,6 +90,18 @@ class _LiquidSelectorState extends State<LiquidSelector> with SingleTickerProvid
     if (!_dragging && (_x.target - widget.selectedIndex).abs() > 0.001) {
       _x.animateTo(widget.selectedIndex.toDouble(), LiquidSprings.travel);
       _m.kick();
+    }
+    if (oldWidget.selectedIndex != widget.selectedIndex && _hoverIndex != null) _hoverOver(_hoverIndex);
+  }
+
+  /// Glides the hover platter to option [i] (null: the pointer left). Over
+  /// the chosen option it fades, since the resting platter marks it.
+  void _hoverOver(int? i) {
+    _hoverIndex = i;
+    if (i == null) {
+      _hover.leave();
+    } else {
+      _hover.moveTo(i.toDouble(), i + 1.0, strength: i == widget.selectedIndex ? 0 : 1);
     }
   }
 
@@ -152,19 +166,9 @@ class _LiquidSelectorState extends State<LiquidSelector> with SingleTickerProvid
         return MouseRegion(
           onHover: (e) {
             final i = _slot(e.localPosition.dx).round().clamp(0, _last);
-            if (i != _hoverIndex) {
-              _hoverIndex = i;
-              _hover
-                ..jumpTo(0)
-                ..animateTo(1, LiquidSprings.hover);
-              _m.kick();
-            }
+            if (i != _hoverIndex) _hoverOver(i);
           },
-          onExit: (_) {
-            _hoverIndex = null;
-            _hover.animateTo(0, LiquidSprings.hover);
-            _m.kick();
-          },
+          onExit: (_) => _hoverOver(null),
           child: Listener(
             onPointerDown: (e) {
               if (_pointer != null || (e.kind == PointerDeviceKind.mouse && e.buttons != kPrimaryMouseButton)) return;
@@ -259,7 +263,8 @@ class _LiquidSelectorState extends State<LiquidSelector> with SingleTickerProvid
       width: (itemW + grow * 2) * (1 + 0.2 * j),
       height: (restH + grow * 2) * (1 - 0.18 * j),
     );
-    final platter = widget.platterColor ??
+    final platter =
+        widget.platterColor ??
         (glass.enabled
             ? Color.alphaBlend(
                 scheme.secondary.withValues(alpha: 0.10),
@@ -267,21 +272,26 @@ class _LiquidSelectorState extends State<LiquidSelector> with SingleTickerProvid
               )
             : colors.level(SurfaceLevel.inset));
     final touch = _touch;
-    final hover = _hoverIndex;
-    final hv = _hover.value;
+    // The hover platter makes way for a lifted lens.
+    final hv = _hover.alpha.value.clamp(0.0, 1.0) * (1 - up * 2).clamp(0.0, 1.0);
+    final hs = _hover.start.value, he = _hover.end.value;
+    final hoverCentre = (hs + he) / 2 - .5;
 
     return Stack(
       clipBehavior: Clip.none,
       children: [
-        if (hover != null && hover != widget.selectedIndex && up < 0.5)
+        if (hv > 0.004)
           Positioned(
-            left: pad + hover * itemW + 4 * (1 - hv),
-            top: pad + 4 * (1 - hv),
-            width: itemW - 8 * (1 - hv),
-            height: restH - 8 * (1 - hv),
+            key: const ValueKey('hover platter'),
+            left: pad + hs * itemW + 3 * (1 - hv),
+            top: pad + 3 * (1 - hv),
+            width: math.max(0.0, (he - hs) * itemW - 6 * (1 - hv)),
+            height: restH - 6 * (1 - hv),
             child: Opacity(
               opacity: (hv * 0.4).clamp(0.0, 1.0),
-              child: DecoratedBox(decoration: ShapeDecoration(color: platter, shape: const StadiumBorder())),
+              child: DecoratedBox(
+                decoration: ShapeDecoration(color: platter, shape: const StadiumBorder()),
+              ),
             ),
           ),
         // Resting platter: fades as the lens lifts off it.
@@ -290,7 +300,9 @@ class _LiquidSelectorState extends State<LiquidSelector> with SingleTickerProvid
             rect: lens,
             child: Opacity(
               opacity: ((1 - up) * widget.platterOpacity).clamp(0.0, 1.0),
-              child: DecoratedBox(decoration: ShapeDecoration(color: platter, shape: const StadiumBorder())),
+              child: DecoratedBox(
+                decoration: ShapeDecoration(color: platter, shape: const StadiumBorder()),
+              ),
             ),
           ),
         if (up > 0.01)
@@ -326,9 +338,7 @@ class _LiquidSelectorState extends State<LiquidSelector> with SingleTickerProvid
                   context,
                   i,
                   (1 - (x - i).abs()).clamp(0.0, 1.0),
-                  1 +
-                      widget.magnify * up * (1 - (x - i).abs()).clamp(0.0, 1.0) +
-                      (i == hover && up < 0.5 ? 0.04 * hv : 0),
+                  1 + widget.magnify * up * (1 - (x - i).abs()).clamp(0.0, 1.0) + 0.04 * hv * (1 - (hoverCentre - i).abs()).clamp(0.0, 1.0),
                 ),
               ),
           ],
@@ -450,6 +460,8 @@ class _NavigationDockState extends State<NavigationDock> with SingleTickerProvid
                             opacity: fade,
                             child: _DockItem(
                               destination: destinations[i],
+                              selected: widget.selectedIndex == i,
+                              onTap: () => widget.onSelected(i),
                               emphasis: emphasis,
                               magnify: magnify * (1 - 0.12 * m1 * (i == widget.selectedIndex ? 0 : 1)),
                             ),
@@ -481,9 +493,11 @@ class _NavigationDockState extends State<NavigationDock> with SingleTickerProvid
 }
 
 class _DockItem extends StatelessWidget {
-  const _DockItem({required this.destination, required this.emphasis, required this.magnify});
+  const _DockItem({required this.destination, required this.selected, required this.onTap, required this.emphasis, required this.magnify});
 
   final NavDestination destination;
+  final bool selected;
+  final VoidCallback onTap;
   final double emphasis;
   final double magnify;
 
@@ -493,8 +507,11 @@ class _DockItem extends StatelessWidget {
     final color = Color.lerp(scheme.onSurface, scheme.primary, emphasis)!;
     return Semantics(
       button: true,
-      selected: emphasis > 0.5,
+      selected: selected,
+      onTap: onTap,
+      excludeSemantics: true,
       label: destination.label,
+      value: (destination.badge ?? 0) > 0 ? destination.badge.toString() : null,
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
         child: Transform.scale(
@@ -505,17 +522,17 @@ class _DockItem extends StatelessWidget {
               Stack(
                 clipBehavior: Clip.none,
                 children: [
-                  Icon(emphasis > 0.5 ? destination.activeIcon : destination.icon, size: 23, color: color),
-                  if ((destination.badge ?? 0) > 0)
-                    Positioned(right: -10, top: -6, child: CountBadge(count: destination.badge!)),
+                  EmphasisIcon(destination.icon, activeIcon: destination.activeIcon, emphasis: emphasis, size: 23, color: color),
+                  if ((destination.badge ?? 0) > 0) Positioned(right: -10, top: -6, child: CountBadge(count: destination.badge!)),
                 ],
               ),
               const SizedBox(height: 3),
-              Text(
+              EmphasisText(
                 destination.label,
-                maxLines: 1,
+                emphasis: emphasis,
+                strong: FontWeight.w600,
                 textScaler: MediaQuery.textScalerOf(context).clamp(maxScaleFactor: 1.2),
-                style: TextStyle(fontSize: 10.5, fontWeight: emphasis > 0.5 ? FontWeight.w600 : FontWeight.w500, color: color),
+                style: TextStyle(fontSize: 10.5, color: color),
               ),
             ],
           ),

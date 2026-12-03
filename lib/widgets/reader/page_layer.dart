@@ -48,6 +48,7 @@ class _PageAnnotationLayerState extends State<PageAnnotationLayer> {
   PageTextIndex? _text;
   PdfAnnotation? _preview;
   final List<NormPoint> _ink = [];
+  final _inkChanges = ValueNotifier<int>(0);
   NormPoint? _start;
   Offset? _downPos;
   int? _activePointer;
@@ -99,6 +100,7 @@ class _PageAnnotationLayerState extends State<PageAnnotationLayer> {
   @override
   void dispose() {
     _c.removeListener(_warmMarkupText);
+    _inkChanges.dispose();
     super.dispose();
   }
 
@@ -134,7 +136,9 @@ class _PageAnnotationLayerState extends State<PageAnnotationLayer> {
                 child: IgnorePointer(
                   child: RepaintBoundary(
                     child: CustomPaint(
-                      painter: LiveAnnotationPreviewPainter(preview: _preview, darkPage: widget.darkPage),
+                      painter: _preview is InkAnnotation
+                          ? _InkPreviewPainter(_preview! as InkAnnotation, widget.darkPage, _inkChanges)
+                          : LiveAnnotationPreviewPainter(preview: _preview, darkPage: widget.darkPage),
                     ),
                   ),
                 ),
@@ -253,7 +257,7 @@ class _PageAnnotationLayerState extends State<PageAnnotationLayer> {
         if (_ink.isEmpty) return;
         if ((_ink.last.toOffset(_size) - e.localPosition).distance < 1.2) return;
         _ink.add(_norm(e.localPosition, _pressureOf(e)));
-        _updateInkPreview(tool);
+        _inkChanges.value++;
       case AnnotationTool.shape:
         _updateShapePreview(_norm(e.localPosition));
       case AnnotationTool.highlight || AnnotationTool.underline || AnnotationTool.strikethrough:
@@ -311,7 +315,7 @@ class _PageAnnotationLayerState extends State<PageAnnotationLayer> {
         colorValue: _c.activeColor.toARGB32(),
         opacity: _c.opacity,
         createdAt: DateTime.now(),
-        points: List.of(_ink),
+        points: _ink,
         strokeWidth: _c.strokeWidth,
         isHighlighter: tool == AnnotationTool.marker,
       );
@@ -397,7 +401,7 @@ class _PageAnnotationLayerState extends State<PageAnnotationLayer> {
             opacity: p.opacity,
             createdAt: now,
             author: _c.author,
-            points: _simplify(List.of(_ink)),
+            points: List.unmodifiable(_simplify(_ink)),
             strokeWidth: p.strokeWidth,
             isHighlighter: p.isHighlighter,
           );
@@ -646,6 +650,20 @@ class _PageAnnotationLayerState extends State<PageAnnotationLayer> {
     }
     return widgets;
   }
+}
+
+class _InkPreviewPainter extends CustomPainter {
+  _InkPreviewPainter(this.stroke, this.darkPage, Listenable changes) : super(repaint: changes);
+  final InkAnnotation stroke;
+  final bool darkPage;
+
+  @override
+  void paint(Canvas canvas, Size size) =>
+      paintPageAnnotations(canvas, Offset.zero & size, [stroke], darkPage: darkPage);
+
+  @override
+  bool shouldRepaint(_InkPreviewPainter old) =>
+      stroke != old.stroke || darkPage != old.darkPage;
 }
 
 class _StoredAnnotationsPainter extends CustomPainter {

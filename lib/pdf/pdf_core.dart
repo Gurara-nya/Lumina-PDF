@@ -17,6 +17,12 @@ class PdfFormatError implements Exception {
   String toString() => 'PdfFormatError: $message';
 }
 
+/// A resource limit must stop inspection even when the repair reader could
+/// otherwise try the same work again from a different offset.
+class _PdfLimitError extends PdfFormatError {
+  _PdfLimitError(super.message);
+}
+
 // ---------------------------------------------------------------------------
 // Object model
 // ---------------------------------------------------------------------------
@@ -226,7 +232,19 @@ class PdfParser {
     return false;
   }
 
+  int _depth = 0;
+
   PdfObj parseObject() {
+    if (_depth >= 64) throw _PdfLimitError('PDF object nesting exceeds 64');
+    _depth++;
+    try {
+      return _parseObject();
+    } finally {
+      _depth--;
+    }
+  }
+
+  PdfObj _parseObject() {
     skipWhitespace();
     if (pos >= bytes.length) throw PdfFormatError('Unexpected end of data');
     final c = bytes[pos];
@@ -513,7 +531,7 @@ int _lastIndexOf(Uint8List bytes, String pattern, [int? before]) {
 // Stream decoding
 // ---------------------------------------------------------------------------
 
-Uint8List decodeStream(PdfStream stream, PdfFile? file) {
+Uint8List decodeStream(PdfStream stream, PdfFile? file, {int maxDecodedBytes = _maxDecodedBytes}) {
   var filters = stream.dict['Filter'];
   var parms = stream.dict['DecodeParms'];
   if (file != null) {
@@ -543,7 +561,7 @@ Uint8List decodeStream(PdfStream stream, PdfFile? file) {
     final parm = i < parmList.length ? parmList[i] : null;
     switch (filterList[i]) {
       case 'FlateDecode' || 'Fl':
-        data = _inflate(data);
+        data = _inflate(data, maxDecodedBytes.clamp(0, _maxDecodedBytes));
         data = _applyPredictor(data, parm);
       default:
         throw PdfFormatError('Unsupported stream filter ${filterList[i]}');
@@ -552,13 +570,43 @@ Uint8List decodeStream(PdfStream stream, PdfFile? file) {
   return data;
 }
 
-Uint8List _inflate(Uint8List data) {
+const _maxDecodedBytes = 64 * 1024 * 1024;
+
+class _DecodedSink implements Sink<List<int>> {
+  _DecodedSink(this.limit);
+  final int limit;
+  final bytes = BytesBuilder(copy: false);
+
+  @override
+  void add(List<int> chunk) {
+    if (chunk.length > limit - bytes.length) {
+      throw _PdfLimitError('Decoded PDF stream exceeds its byte limit');
+    }
+    bytes.add(chunk);
+  }
+
+  @override
+  void close() {}
+}
+
+Uint8List _inflate(Uint8List data, int limit) {
+  Uint8List decode(bool raw) {
+    final out = _DecodedSink(limit);
+    final input = ZLibDecoder(raw: raw).startChunkedConversion(out);
+    const chunk = 4096;
+    for (var i = 0; i < data.length; i += chunk) {
+      input.add(Uint8List.sublistView(data, i, (i + chunk).clamp(i, data.length)));
+    }
+    input.close();
+    return out.bytes.takeBytes();
+  }
+
   try {
-    return Uint8List.fromList(ZLibDecoder().convert(data));
-  } catch (_) {
+    return decode(false);
+  } on FormatException {
     try {
-      return Uint8List.fromList(ZLibDecoder(raw: true).convert(data));
-    } catch (e) {
+      return decode(true);
+    } on FormatException catch (e) {
       throw PdfFormatError('Corrupt Flate stream: $e');
     }
   }
@@ -574,20 +622,27 @@ Uint8List _applyPredictor(Uint8List data, PdfDict? parm) {
   final colors = (parm['Colors'] as PdfNum?)?.intValue ?? 1;
   final bpc = (parm['BitsPerComponent'] as PdfNum?)?.intValue ?? 8;
   final columns = (parm['Columns'] as PdfNum?)?.intValue ?? 1;
-  final bpp = ((colors * bpc) / 8).ceil().clamp(1, 16);
-  final rowLength = ((columns * colors * bpc) / 8).ceil();
+  if (colors < 1 || colors > 32 || !const {1, 2, 4, 8, 16}.contains(bpc) ||
+      columns < 1 || columns > (_maxDecodedBytes * 8) ~/ (colors * bpc)) {
+    throw PdfFormatError('Invalid PDF predictor dimensions');
+  }
+  final bpp = (colors * bpc + 7) ~/ 8;
+  final rowLength = (columns * colors * bpc + 7) ~/ 8;
+  if (predictor > 15 || data.isEmpty || data.length > _maxDecodedBytes || data.length % (rowLength + 1) != 0) {
+    throw PdfFormatError('Invalid PDF predictor row size');
+  }
   final rows = data.length ~/ (rowLength + 1);
   final out = Uint8List(rows * rowLength);
-  final prev = Uint8List(rowLength);
   for (var r = 0; r < rows; r++) {
     final base = r * (rowLength + 1);
     final type = data[base];
-    final row = Uint8List(rowLength);
+    if (type > 4) throw PdfFormatError('Invalid PDF predictor filter');
+    final row = Uint8List.sublistView(out, r * rowLength, (r + 1) * rowLength);
     for (var i = 0; i < rowLength; i++) {
       final raw = data[base + 1 + i];
       final left = i >= bpp ? row[i - bpp] : 0;
-      final up = prev[i];
-      final upLeft = i >= bpp ? prev[i - bpp] : 0;
+      final up = r == 0 ? 0 : out[(r - 1) * rowLength + i];
+      final upLeft = r == 0 || i < bpp ? 0 : out[(r - 1) * rowLength + i - bpp];
       int v;
       switch (type) {
         case 0:
@@ -610,8 +665,6 @@ Uint8List _applyPredictor(Uint8List data, PdfDict? parm) {
       }
       row[i] = v & 0xFF;
     }
-    out.setRange(r * rowLength, (r + 1) * rowLength, row);
-    prev.setAll(0, row);
   }
   return out;
 }
@@ -621,6 +674,7 @@ Uint8List _applyPredictor(Uint8List data, PdfDict? parm) {
 // ---------------------------------------------------------------------------
 
 class XrefEntry {
+  const XrefEntry.free(this.gen) : type = 0, offset = 0, streamNum = 0, index = 0;
   const XrefEntry.inUse(this.offset, this.gen) : type = 1, streamNum = 0, index = 0;
   const XrefEntry.compressed(this.streamNum, this.index) : type = 2, offset = 0, gen = 0;
 
@@ -665,16 +719,25 @@ class PdfFile {
   final Uint8List bytes;
   final Map<int, XrefEntry> _xref = {};
   final Map<int, PdfObj> _cache = {};
+  final Set<int> _resolving = {};
   final Map<int, (Uint8List, List<int>, List<int>, int)> _objStreams = {};
+  static const _objectStreamBudget = 128 * 1024 * 1024;
+  int _objectStreamBytes = 0;
+  int _xrefEntriesRead = 0;
 
   late PdfDict trailer;
   late int startXref;
 
   /// Whether the newest cross-reference section is a stream (PDF 1.5+).
   bool newestSectionIsStream = false;
+  bool _reconstructed = false;
+  bool get reconstructed => _reconstructed;
 
   /// Highest object number + 1 across all sections.
-  int get size => (trailer['Size'] as PdfNum?)?.intValue ?? (_maxObj + 1);
+  int get size {
+    final declared = (trailer['Size'] as PdfNum?)?.intValue ?? 0;
+    return declared > _maxObj ? declared : _maxObj + 1;
+  }
   int _maxObj = 0;
 
   bool get isEncrypted => trailer.containsKey('Encrypt');
@@ -697,6 +760,8 @@ class PdfFile {
         try {
           _readXrefChain(off);
           ok = rootRef != null;
+        } on _PdfLimitError {
+          rethrow;
         } catch (_) {
           ok = false;
         }
@@ -713,25 +778,35 @@ class PdfFile {
     int? next = offset;
     while (next != null && !visited.contains(next)) {
       visited.add(next);
-      final (dict, isStream) = _readXrefSection(next);
+      final section = <int, XrefEntry>{};
+      final (dict, isStream) = _readXrefSection(next, section);
       if (first) {
         trailer = dict;
         newestSectionIsStream = isStream;
         first = false;
+      } else {
+        for (final key in ['Root', 'Encrypt', 'Info', 'ID']) {
+          final inherited = dict[key];
+          if (inherited != null && !trailer.containsKey(key)) trailer[key] = inherited;
+        }
       }
       final stm = dict['XRefStm'];
       if (stm is PdfNum && !visited.contains(stm.intValue)) {
         visited.add(stm.intValue);
-        try {
-          _readXrefSection(stm.intValue);
-        } catch (_) {}
+        final supplement = <int, XrefEntry>{};
+        _readXrefSection(stm.intValue, supplement);
+        section.addAll(supplement);
+      }
+      section.forEach((id, entry) => _xref.putIfAbsent(id, () => entry));
+      if (_xref.length > 1000000 || visited.length > 4096) {
+        throw _PdfLimitError('PDF cross-reference budget exceeded');
       }
       final prev = dict['Prev'];
       next = prev is PdfNum ? prev.intValue : null;
     }
   }
 
-  (PdfDict, bool) _readXrefSection(int offset) {
+  (PdfDict, bool) _readXrefSection(int offset, Map<int, XrefEntry> section) {
     final p = PdfParser(bytes, offset);
     p.skipWhitespace();
     if (p.readToken(peek: true) == 'xref') {
@@ -746,7 +821,10 @@ class PdfFile {
         }
         final start = int.tryParse(p.readToken());
         final count = int.tryParse(p.readToken());
-        if (start == null || count == null) throw PdfFormatError('Bad xref table');
+        if (start == null || start < 0 || count == null || count < 0) {
+          throw PdfFormatError('Bad xref table');
+        }
+        _reserveXrefEntries(count);
         for (var i = 0; i < count; i++) {
           final off = int.tryParse(p.readToken());
           final gen = int.tryParse(p.readToken());
@@ -755,7 +833,11 @@ class PdfFile {
           final num = start + i;
           if (num > _maxObj) _maxObj = num;
           if (kind == 'n' && off > 0) {
-            _xref.putIfAbsent(num, () => XrefEntry.inUse(off, gen));
+            section[num] = XrefEntry.inUse(off, gen);
+          } else if (kind == 'f') {
+            section[num] = XrefEntry.free(gen);
+          } else {
+            throw PdfFormatError('Invalid xref entry');
           }
         }
       }
@@ -770,7 +852,12 @@ class PdfFile {
     final index = dict['Index'] is PdfArray
         ? (dict['Index'] as PdfArray).items.map((e) => (e as PdfNum).intValue).toList()
         : <int>[0, size];
+    if (w.length != 3 || w.any((width) => width < 0 || width > 8) ||
+        index.length.isOdd || index.any((value) => value < 0)) {
+      throw PdfFormatError('Invalid xref stream layout');
+    }
     final entryLen = w[0] + w[1] + w[2];
+    if (entryLen == 0) throw PdfFormatError('Empty xref stream entries');
     var cursor = 0;
     int field(int width) {
       var v = 0;
@@ -783,6 +870,10 @@ class PdfFile {
     for (var s = 0; s + 1 < index.length; s += 2) {
       final start = index[s];
       final count = index[s + 1];
+      if (count > (data.length - cursor) ~/ entryLen) {
+        throw PdfFormatError('Invalid xref stream count');
+      }
+      _reserveXrefEntries(count);
       for (var i = 0; i < count; i++) {
         if (cursor + entryLen > data.length) break;
         final type = w[0] == 0 ? 1 : field(w[0]);
@@ -790,27 +881,38 @@ class PdfFile {
         final f3 = field(w[2]);
         final num = start + i;
         if (num > _maxObj) _maxObj = num;
-        if (type == 1 && f2 > 0) {
-          _xref.putIfAbsent(num, () => XrefEntry.inUse(f2, f3));
+        if (type == 0) {
+          section[num] = XrefEntry.free(f3);
+        } else if (type == 1 && f2 > 0) {
+          section[num] = XrefEntry.inUse(f2, f3);
         } else if (type == 2) {
-          _xref.putIfAbsent(num, () => XrefEntry.compressed(f2, f3));
+          section[num] = XrefEntry.compressed(f2, f3);
         }
       }
     }
     return (dict, true);
   }
 
+  void _reserveXrefEntries(int count) {
+    if (count > 1000000 - _xrefEntriesRead) throw _PdfLimitError('PDF cross-reference budget exceeded');
+    _xrefEntriesRead += count;
+  }
+
   /// Rebuilds the cross-reference by scanning for `n g obj` markers — used for
   /// damaged files whose offsets do not match their content.
   void _reconstruct() {
+    _reconstructed = true;
     _xref.clear();
     _cache.clear();
+    _objStreams.clear();
+    _objectStreamBytes = 0;
     final text = latin1.decode(bytes, allowInvalid: true);
     final re = RegExp(r'(?<![0-9])(\d{1,10})\s+(\d{1,5})\s+obj\b');
     for (final m in re.allMatches(text)) {
       final num = int.parse(m.group(1)!);
       final gen = int.parse(m.group(2)!);
       _xref[num] = XrefEntry.inUse(m.start, gen);
+      if (_xref.length > 1000000) throw _PdfLimitError('PDF object count exceeds limit');
       if (num > _maxObj) _maxObj = num;
     }
     // Objects inside object streams.
@@ -824,6 +926,8 @@ class PdfFile {
             if (nums[i] > _maxObj) _maxObj = nums[i];
           }
         }
+      } on _PdfLimitError {
+        rethrow;
       } catch (_) {}
     }
     PdfDict? found;
@@ -876,19 +980,31 @@ class PdfFile {
   }
 
   PdfObj getObject(PdfRef ref) {
+    final entry = _xref[ref.num];
+    if (entry == null || entry.type == 0 || entry.gen != ref.gen) return PdfNull.instance;
     final cached = _cache[ref.num];
     if (cached != null) return cached;
-    final entry = _xref[ref.num];
-    if (entry == null) return PdfNull.instance;
+    if (_resolving.length >= 64 || !_resolving.add(ref.num)) throw PdfFormatError('Cyclic PDF reference');
+    try {
+      return _readObject(ref, entry);
+    } finally {
+      _resolving.remove(ref.num);
+    }
+  }
+
+  PdfObj _readObject(PdfRef ref, XrefEntry entry) {
     PdfObj obj;
     if (entry.type == 1) {
       final p = PdfParser(bytes, entry.offset)..lengthResolver = _resolveLength;
       try {
-        final (n, _, o) = p.parseIndirectObject();
-        if (n != ref.num) throw PdfFormatError('Object number mismatch');
+        final (n, g, o) = p.parseIndirectObject();
+        if (n != ref.num || g != ref.gen) throw PdfFormatError('Object reference mismatch');
         obj = o;
+      } on _PdfLimitError {
+        rethrow;
       } catch (_) {
         // Offset drifted: look for the marker nearby.
+        _reconstructed = true;
         obj = _findObjectNear(ref, entry.offset) ?? PdfNull.instance;
       }
     } else {
@@ -909,7 +1025,7 @@ class PdfFile {
     final marker = '${ref.num} ${ref.gen} obj';
     final from = (offset - 4096).clamp(0, bytes.length);
     final idx = _indexOf(bytes, marker, from);
-    if (idx < 0) return null;
+    if (idx < 0 || idx > offset + 4096 || (idx > 0 && !_isWhite(bytes[idx - 1]))) return null;
     final p = PdfParser(bytes, idx)..lengthResolver = _resolveLength;
     final (_, _, o) = p.parseIndirectObject();
     return o;
@@ -926,11 +1042,17 @@ class PdfFile {
     final entry = _xref[num];
     if (entry == null || entry.type != 1) throw PdfFormatError('Missing object stream $num');
     final p = PdfParser(bytes, entry.offset)..lengthResolver = _resolveLength;
-    final (_, _, obj) = p.parseIndirectObject();
+    final (id, generation, obj) = p.parseIndirectObject();
+    if (id != num || generation != entry.gen) throw PdfFormatError('Object stream reference mismatch');
     if (obj is! PdfStream) throw PdfFormatError('Object stream $num is not a stream');
-    final data = decodeStream(obj, this);
+    final remaining = _objectStreamBudget - _objectStreamBytes;
+    final data = decodeStream(obj, this, maxDecodedBytes: remaining);
+    if (data.length > remaining) throw _PdfLimitError('PDF object stream cache exceeds its limit');
     final n = (resolve(obj.dict['N']) as PdfNum).intValue;
     final first = (resolve(obj.dict['First']) as PdfNum).intValue;
+    if (n < 0 || n > 1000000 || first < 0 || first > data.length || n > first ~/ 3) {
+      throw PdfFormatError('Invalid PDF object stream header');
+    }
     final hp = PdfParser(data);
     final nums = <int>[];
     final offsets = <int>[];
@@ -940,6 +1062,7 @@ class PdfFile {
     }
     final result = (data, nums, offsets, first);
     _objStreams[num] = result;
+    _objectStreamBytes += data.length;
     return result;
   }
 
@@ -964,7 +1087,7 @@ class PdfFile {
     }
 
     void walk(PdfObj node, List<double>? media, List<double>? crop, int rotate, int depth) {
-      if (depth > 64) return;
+      if (depth > 64) throw PdfFormatError('PDF page tree exceeds 64 levels');
       final ref = node is PdfRef ? node : null;
       if (ref != null) {
         if (visited.contains(ref.num)) return;

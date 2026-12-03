@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../design/controls.dart';
 import '../../models/annotation.dart';
 
 /// Three line drawings on the same 24-unit grid. The slider moves ink into
@@ -13,7 +14,7 @@ class ToolGlyph extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (group != ToolGroup.ink && group != ToolGroup.markup && group != ToolGroup.eraser) {
-      return Icon(emphasis > 0.5 ? group.activeIcon : group.icon, size: 22, color: color);
+      return EmphasisIcon(group.icon, activeIcon: group.activeIcon, emphasis: emphasis, size: 22, color: color);
     }
     return CustomPaint(size: const Size.square(22), painter: _ToolDrawing(group, emphasis, color));
   }
@@ -44,8 +45,7 @@ class _ToolDrawing extends CustomPainter {
     ..lineTo(9.5, 15.5)
     ..lineTo(7.5, 12.5)
     ..close();
-  static final _eraser = Path()
-    ..addRRect(RRect.fromRectAndRadius(const Rect.fromLTRB(7.4, 3, 16.6, 20.5), const Radius.circular(2)));
+  static final _eraser = Path()..addRRect(RRect.fromRectAndRadius(const Rect.fromLTRB(7.4, 3, 16.6, 20.5), const Radius.circular(2)));
   static final _nibLines = Path()
     ..moveTo(8.5, 11.7)
     ..lineTo(15.5, 11.7)
@@ -81,10 +81,7 @@ class _ToolDrawing extends CustomPainter {
     if (emphasis > 0) {
       canvas.save();
       canvas.clipPath(outline);
-      canvas.drawRect(
-        Rect.fromLTRB(6, 22 - emphasis * 19.5, 18, 22),
-        Paint()..color = color.withValues(alpha: 0.48 * emphasis),
-      );
+      canvas.drawRect(Rect.fromLTRB(6, 22 - emphasis * 19.5, 18, 22), Paint()..color = color.withValues(alpha: 0.48 * emphasis));
       canvas.restore();
     }
     canvas.drawPath(outline, line);

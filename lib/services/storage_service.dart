@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -7,10 +8,15 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
 
 import '../design/colors.dart';
 import '../models/document_session.dart';
 import '../models/preferences.dart';
+
+enum BundleLoadStatus { missing, valid, partial, recovered, corrupt }
+
+typedef BundleRead = ({BundleLoadStatus status, DocumentAnnotationBundle? bundle});
 
 /// Local persistence: preferences, the library, per-document sidecars and
 /// reading activity.
@@ -55,8 +61,13 @@ class StorageService {
     return dir;
   }
 
-  static String docKey(String filePath) =>
-      sha256.convert(utf8.encode(p.normalize(filePath).toLowerCase())).toString();
+  static String docKey(String filePath) {
+    final name = p.normalize(filePath);
+    return _hashPath(Platform.isWindows ? name.toLowerCase() : name);
+  }
+
+  static String _hashPath(String name) => sha256.convert(utf8.encode(name)).toString();
+  static String _legacyKey(String path) => _hashPath(p.normalize(path).toLowerCase());
 
   Future<AppPreferences> loadPreferences() async {
     final prefs = await SharedPreferences.getInstance();
@@ -129,94 +140,239 @@ class StorageService {
   }
 
   Future<List<RecentDocument>> loadRecentDocuments() async {
-    try {
-      final base = await _baseDir();
-      final file = File(p.join(base.path, 'recent_documents.json'));
-      if (!await file.exists()) return [];
-      final raw = jsonDecode(await file.readAsString());
-      if (raw is! List) return [];
-      return raw.whereType<Map<String, dynamic>>().map(RecentDocument.fromJson).toList();
-    } catch (_) {
-      return [];
+    final base = await _baseDir();
+    final primary = File(p.join(base.path, 'recent_documents.json'));
+    for (final file in [primary, File('${primary.path}.bak')]) {
+      if (!await file.exists()) continue;
+      final bytes = await file.readAsBytes();
+      try {
+        return _decodeRecents(bytes);
+      } on Object {
+        if (file == primary) await _atomicBytes(File('${file.path}.corrupt.bak'), bytes);
+      }
     }
+    return [];
+  }
+
+  static List<RecentDocument> _decodeRecents(List<int> bytes) {
+    final raw = jsonDecode(utf8.decode(bytes)) as List;
+    return [for (final row in raw) RecentDocument.fromJson(row as Map<String, dynamic>)];
   }
 
   Future<void> saveRecentDocuments(List<RecentDocument> docs) {
     final text = const JsonEncoder.withIndent('  ').convert(docs.map((e) => e.toJson()).toList());
-    return _serial('recents', () async {
+    return _serial(['recents'], () async {
       final base = await _baseDir();
-      await _replace(File(p.join(base.path, 'recent_documents.json')), text);
+      await _replace(File(p.join(base.path, 'recent_documents.json')), text, recents: true);
     });
   }
 
-  /// Saves of one file run one after another, in the order they were asked
-  /// for: each takes its content when called and joins the queue before any
-  /// await, so an older version can never land after a newer one, and two
-  /// writes never share the temporary file.
+  // Reserve all affected keys before the first await, including both ends of a move.
   final _writes = <String, Future<void>>{};
 
-  Future<void> _serial(String key, Future<void> Function() write) {
-    final next = (_writes[key] ?? Future<void>.value()).catchError((Object _) {}).then((_) => write());
-    _writes[key] = next;
-    next.whenComplete(() {
-      if (identical(_writes[key], next)) _writes.remove(key);
-    }).ignore();
-    return next;
-  }
-
-  /// Replaces [file] with [text] in one step: an exit or a crash mid-write
-  /// leaves the previous version, never half a file (an unreadable library
-  /// list would come back empty).
-  static Future<void> _replace(File file, String text) async {
-    final tmp = File('${file.path}.tmp');
-    await tmp.writeAsString(text, flush: true);
-    await tmp.rename(file.path);
-  }
-
-  Future<DocumentAnnotationBundle?> loadBundleOrNull(String filePath) async {
-    try {
-      final dir = await subDir('annotations');
-      final file = File(p.join(dir.path, '${docKey(filePath)}.json'));
-      final stat = await file.stat();
-      if (stat.type != FileSystemEntityType.file) return null;
-      final source = file.path;
-      if (stat.size >= 128 * 1024) {
-        // Large sidecars are decoded off the UI isolate, which also encodes
-        // each annotation once so later saves only encode what changed.
-        final decoded = await Isolate.run(() => _decodeWithEncodings(File(source).readAsStringSync()));
-        if (decoded == null) return null;
-        final (bundle, encodings) = decoded;
-        for (var i = 0; i < encodings.length; i++) {
-          DocumentAnnotationBundle.remember(bundle.annotations[i], encodings[i]);
-        }
-        return bundle;
+  Future<T> _serial<T>(Iterable<String> keys, Future<T> Function() action) {
+    final ids = keys.toSet();
+    final earlier = [for (final id in ids) ?_writes[id]];
+    final result = Future.wait(earlier).then((_) => action());
+    late final Future<void> tail;
+    tail = result.then<void>((_) {}, onError: (Object _) {}).whenComplete(() {
+      for (final id in ids) {
+        if (identical(_writes[id], tail)) _writes.remove(id);
       }
-      return _decodeBundle(await file.readAsString());
-    } catch (_) {
+    });
+    for (final id in ids) { _writes[id] = tail; }
+    return result;
+  }
+
+  static Future<void> _atomicBytes(File file, List<int> bytes) async {
+    final temp = File('${file.path}.${const Uuid().v4()}.tmp');
+    try {
+      await temp.writeAsBytes(bytes, flush: true);
+      for (var attempt = 0; ; attempt++) {
+        try {
+          await temp.rename(file.path);
+          return;
+        } on FileSystemException {
+          if (!Platform.isWindows || attempt == 3) rethrow;
+          await Future<void>.delayed(Duration(milliseconds: 20 << attempt));
+        }
+      }
+    } finally {
+      if (await temp.exists()) await temp.delete();
+    }
+  }
+
+  static Future<void> _replace(File file, String text, {bool recents = false}) async {
+    if (await file.exists()) {
+      final old = await file.readAsBytes();
+      final valid = await Isolate.run(() {
+        try {
+          if (recents) {
+            _decodeRecents(old);
+            return true;
+          }
+          return _decodeBundle(old).status == BundleLoadStatus.valid;
+        } on Object {
+          return false;
+        }
+      });
+      await _atomicBytes(File('${file.path}${valid ? '.bak' : '.corrupt.bak'}'), old);
+    }
+    await _atomicBytes(file, utf8.encode(text));
+  }
+
+  static BundleRead _decodeBundle(List<int> bytes) {
+    final raw = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+    if (!raw.containsKey('annotations') && !raw.containsKey('bookmarks') && !raw.containsKey('lastPage')) {
+      throw const FormatException('Invalid sidecar');
+    }
+    final bundle = DocumentAnnotationBundle.fromJson(raw);
+    final partial = bundle.annotations.length != ((raw['annotations'] as List?)?.length ?? 0) ||
+        bundle.bookmarks.length != ((raw['bookmarks'] as List?)?.length ?? 0);
+    return (status: partial ? BundleLoadStatus.partial : BundleLoadStatus.valid, bundle: bundle);
+  }
+
+  Future<File> _bundleFile(String path) async {
+    final dir = await subDir('annotations');
+    return File(p.join(dir.path, '${docKey(path)}.json'));
+  }
+
+  static const _suffixes = ['', '.bak', '.corrupt.bak'];
+
+  static Future<bool> _hasBundleFiles(File file) async {
+    for (final suffix in _suffixes) {
+      if (await File('${file.path}$suffix').exists()) return true;
+    }
+    return false;
+  }
+
+  static Future<String?> _legacyOwner(List<int> bytes) => Isolate.run(
+    () => (jsonDecode(utf8.decode(bytes)) as Map)['sourcePath'] as String?,
+  );
+
+  // Keep the worker entry in a static scope: the caller is inside a storage
+  // queue whose captured Futures cannot cross an isolate boundary.
+  static Future<(BundleRead?, List<String>)> _decodeLarge(List<int> bytes) => Isolate.run(() {
+    final read = _tryDecode(bytes);
+    final encodings = <String>[];
+    final bundle = read?.bundle;
+    if (bundle != null) {
+      for (final annotation in bundle.annotations) {
+        encodings.add(jsonEncode(annotation.toJson()));
+      }
+    }
+    return (read, encodings);
+  });
+
+  Future<File> _readableFile(String path) async {
+    final primary = await _bundleFile(path);
+    if (docKey(path) == _legacyKey(path) || await _hasBundleFiles(primary)) return primary;
+    final legacy = File(p.join(primary.parent.path, '${_legacyKey(path)}.json'));
+    // Current-format files identify their owner. Older lowercase keys on Android
+    // have no owner field; never claim one if the lowercase PDF also exists.
+    if (await File(p.normalize(path).toLowerCase()).exists()) return primary;
+    for (final suffix in ['', '.bak']) {
+      final candidate = File('${legacy.path}$suffix');
+      if (!await candidate.exists()) continue;
+      final bytes = await candidate.readAsBytes();
+      try {
+        final owner = await _legacyOwner(bytes);
+        if (owner != null && !p.equals(owner, path)) return primary;
+        break;
+      } on Object {
+        continue;
+      }
+    }
+    return legacy;
+  }
+
+  Future<BundleRead> loadBundleResult(String filePath) =>
+      _serial([docKey(filePath), _legacyKey(filePath)], () async {
+        final primary = await _readableFile(filePath);
+        var status = BundleLoadStatus.missing;
+        for (final suffix in ['', '.bak']) {
+          final file = File('${primary.path}$suffix');
+          if (!await file.exists()) continue;
+          final bytes = await file.readAsBytes();
+          BundleRead? result;
+          if (bytes.length >= 128 * 1024) {
+            final decoded = await _decodeLarge(bytes);
+            result = decoded.$1;
+            final annotations = result?.bundle?.annotations;
+            if (annotations != null) {
+              for (var i = 0; i < annotations.length; i++) {
+                DocumentAnnotationBundle.remember(annotations[i], decoded.$2[i]);
+              }
+            }
+          } else {
+            result = _tryDecode(bytes);
+          }
+          if (suffix.isEmpty && result?.status != BundleLoadStatus.valid) {
+            await _atomicBytes(File('${primary.path}.corrupt.bak'), bytes);
+          }
+          if (result != null) {
+            return suffix.isEmpty ? result : (status: BundleLoadStatus.recovered, bundle: result.bundle);
+          }
+          status = BundleLoadStatus.corrupt;
+        }
+        return (status: status, bundle: null);
+      });
+
+  static BundleRead? _tryDecode(List<int> bytes) {
+    try {
+      return _decodeBundle(bytes);
+    } on Object {
       return null;
     }
   }
 
-  static DocumentAnnotationBundle? _decodeBundle(String text) {
-    final content = jsonDecode(text);
-    return content is Map<String, dynamic> ? DocumentAnnotationBundle.fromJson(content) : null;
-  }
-
-  static (DocumentAnnotationBundle, List<String>)? _decodeWithEncodings(String text) {
-    final bundle = _decodeBundle(text);
-    if (bundle == null) return null;
-    return (bundle, [for (final a in bundle.annotations) jsonEncode(a.toJson())]);
-  }
+  Future<DocumentAnnotationBundle?> loadBundleOrNull(String filePath) async =>
+      (await loadBundleResult(filePath)).bundle;
 
   Future<DocumentAnnotationBundle> loadBundle(String filePath) async =>
       await loadBundleOrNull(filePath) ?? DocumentAnnotationBundle.empty();
 
   Future<void> saveBundle(String filePath, DocumentAnnotationBundle bundle) {
     final key = docKey(filePath);
-    final text = bundle.encode();
-    return _serial('bundle $key', () async {
-      final dir = await subDir('annotations');
-      await _replace(File(p.join(dir.path, '$key.json')), text);
+    final text = bundle.encode(sourcePath: p.normalize(filePath));
+    return _serial([key, _legacyKey(filePath)], () async {
+      final source = await _readableFile(filePath);
+      final target = await _bundleFile(filePath);
+      if (source.path != target.path && !await _copyFamily(source, target)) {
+        throw FileSystemException('Sidecar migration conflict', target.path);
+      }
+      await _replace(target, text);
     });
   }
+
+  // Existing destination files must match, so interrupted migrations can be
+  // retried without replacing unrelated annotations already at the new path.
+  static Future<bool> _copyFamily(File source, File target) async {
+    final members = <(File, File)>[];
+    for (final suffix in _suffixes) {
+      final from = File('${source.path}$suffix'), to = File('${target.path}$suffix');
+      if (await to.exists()) {
+        if (!await from.exists() || await sha256.bind(from.openRead()).first != await sha256.bind(to.openRead()).first) {
+          return false;
+        }
+      } else if (await from.exists()) {
+        members.add((from, to));
+      }
+    }
+    for (final (from, to) in members) {
+      await _atomicBytes(to, await from.readAsBytes());
+    }
+    return true;
+  }
+
+  /// Copies a sidecar and its recovery generations to a new path. Retaining
+  /// the source lets a failed library update be retried without losing marks.
+  Future<bool> migrateBundle(String oldPath, String newPath) =>
+      _serial([docKey(oldPath), _legacyKey(oldPath), docKey(newPath), _legacyKey(newPath)], () async {
+        final source = await _readableFile(oldPath), target = await _bundleFile(newPath);
+        if (source.path == target.path) return true;
+        final alias = await _readableFile(newPath);
+        if (alias.path != source.path && alias.path != target.path && await _hasBundleFiles(alias)) return false;
+        return _copyFamily(source, target);
+      });
 }

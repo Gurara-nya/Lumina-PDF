@@ -1,8 +1,14 @@
 #include "flutter_window.h"
 
+#include <flutter/standard_method_codec.h>
+#include <shellapi.h>
+
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "utils.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -27,6 +33,25 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  // Accept PDF files dragged from File Explorer directly onto the window.
+  ::DragAcceptFiles(GetHandle(), TRUE);
+  open_file_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "lumina/open_file",
+          &flutter::StandardMethodCodec::GetInstance());
+  open_file_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "getInitialFile") {
+          channel_ready_ = true;
+          result->Success();
+          FlushDroppedFiles();
+        } else {
+          result->NotImplemented();
+        }
+      });
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -39,7 +64,26 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+void FlutterWindow::FlushDroppedFiles() {
+  if (!channel_ready_ || !open_file_channel_ || pending_dropped_files_.empty()) {
+    return;
+  }
+  flutter::EncodableList list;
+  list.reserve(pending_dropped_files_.size());
+  for (const auto& path : pending_dropped_files_) {
+    list.emplace_back(path);
+  }
+  pending_dropped_files_.clear();
+  open_file_channel_->InvokeMethod(
+      "openFiles", std::make_unique<flutter::EncodableValue>(std::move(list)));
+}
+
 void FlutterWindow::OnDestroy() {
+  if (GetHandle()) {
+    ::DragAcceptFiles(GetHandle(), FALSE);
+  }
+  channel_ready_ = false;
+  open_file_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -65,6 +109,25 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;
+    case WM_DROPFILES: {
+      HDROP drop = reinterpret_cast<HDROP>(wparam);
+      const UINT count = ::DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+      for (UINT i = 0; i < count; ++i) {
+        const UINT chars = ::DragQueryFileW(drop, i, nullptr, 0);
+        if (chars == 0) continue;
+        std::wstring wide(chars + 1, L'\0');
+        if (::DragQueryFileW(drop, i, wide.data(), chars + 1) > 0) {
+          wide.resize(chars);
+          std::string utf8 = Utf8FromUtf16(wide.c_str());
+          if (!utf8.empty()) {
+            pending_dropped_files_.push_back(std::move(utf8));
+          }
+        }
+      }
+      ::DragFinish(drop);
+      FlushDroppedFiles();
+      return 0;
+    }
   }
 
   return Win32Window::MessageHandler(hwnd, message, wparam, lparam);

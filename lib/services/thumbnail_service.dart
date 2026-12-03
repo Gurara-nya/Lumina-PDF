@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:path/path.dart' as p;
@@ -13,39 +14,64 @@ class ThumbnailService {
 
   final StorageService _storage;
   final Map<String, Future<File?>> _pending = {};
+  final _cached = <String, ({int modified, int bytes, File file})>{};
   Future<void> _queue = Future.value();
 
   Future<File?> cover(String pdfPath, {int page = 1, double width = 320}) {
-    final key = '$pdfPath#$page#${width.round()}';
-    return _pending.putIfAbsent(key, () => _load(pdfPath, page, width));
+    if (!width.isFinite || width <= 0) return Future.value(null);
+    final target = width.clamp(1, 1024).round();
+    final key = '$pdfPath#$page#$target';
+    final pending = _pending[key];
+    if (pending != null) return pending;
+    final future = _load(key, pdfPath, page, target.toDouble());
+    _pending[key] = future;
+    return future.whenComplete(() {
+      if (identical(_pending[key], future)) _pending.remove(key);
+    });
   }
 
   void invalidate(String pdfPath) {
-    _pending.removeWhere((k, _) => k.startsWith('$pdfPath#'));
+    _cached.removeWhere((k, _) => k.startsWith('$pdfPath#'));
   }
 
-  Future<File?> _load(String pdfPath, int page, double width) async {
+  Future<void> clearForPath(String pdfPath) async {
+    final prefix = '${StorageService.docKey(pdfPath).substring(0, 24)}_';
+    await Future.wait([for (final e in _pending.entries) if (e.key.startsWith('$pdfPath#')) e.value]);
+    invalidate(pdfPath);
+    await _dropStale(await _storage.subDir('thumbnails'), prefix, '');
+  }
+
+  Future<File?> _load(String key, String pdfPath, int page, double width) async {
     final src = File(pdfPath);
-    if (!await src.exists()) return null;
     final stat = await src.stat();
+    final cached = _cached.remove(key);
+    if (stat.type != FileSystemEntityType.file) return null;
+    final modified = stat.modified.microsecondsSinceEpoch;
+    if (cached != null && cached.modified == modified && cached.bytes == stat.size && await cached.file.exists()) {
+      _cached[key] = cached;
+      return cached.file;
+    }
     final dir = await _storage.subDir('thumbnails');
     final prefix = '${StorageService.docKey(pdfPath).substring(0, 24)}_${page}_${width.round()}_';
-    final name = '$prefix${stat.modified.millisecondsSinceEpoch}.png';
+    final name = '$prefix${modified}_${stat.size}.png';
     final out = File(p.join(dir.path, name));
-    if (await out.exists()) return out;
-
-    // Renders run one at a time so the library never floods PDFium.
-    final completer = Completer<File?>();
-    _queue = _queue.then((_) async {
+    if (!await out.exists()) {
+      // Serialize native renders, including cleanup before the next render.
+      final render = _queue.then((_) async {
+        final result = await _render(pdfPath, page, width, out);
+        if (result != null) await _dropStale(dir, prefix, name);
+        return result;
+      });
+      _queue = render.then<void>((_) {}, onError: (Object _) {});
       try {
-        final rendered = await _render(pdfPath, page, width, out);
-        completer.complete(rendered);
-        if (rendered != null) await _dropStale(dir, prefix, name);
+        if (await render == null) return null;
       } catch (_) {
-        completer.complete(null);
+        return null;
       }
-    });
-    return completer.future;
+    }
+    _cached[key] = (modified: modified, bytes: stat.size, file: out);
+    if (_cached.length > 128) _cached.remove(_cached.keys.first);
+    return out;
   }
 
   /// Writing marks into a PDF changes its date, and with it the cover's name:
@@ -64,9 +90,9 @@ class ThumbnailService {
     try {
       if (doc.pages.isEmpty) return null;
       final page = doc.pages[(pageNumber - 1).clamp(0, doc.pages.length - 1)];
-      final scale = width / page.width;
-      final w = (page.width * scale).round();
-      final h = (page.height * scale).round();
+      final size = renderSize(page.width, page.height, width);
+      if (size == null) return null;
+      final (w, h) = size;
       final image = await page.renderForDisplay(
         fullWidth: w.toDouble(),
         fullHeight: h.toDouble(),
@@ -86,5 +112,18 @@ class ThumbnailService {
     } finally {
       await doc.dispose();
     }
+  }
+
+  /// Fits the entire page within the cover raster budget, including extremely
+  /// narrow receipts. Compute ratios before multiplying to avoid overflow.
+  static (int, int)? renderSize(double pageWidth, double pageHeight, double width) {
+    if (!pageWidth.isFinite || !pageHeight.isFinite || !width.isFinite ||
+        pageWidth <= 0 || pageHeight <= 0 || width <= 0) {
+      return null;
+    }
+    final w = width.clamp(1, 1024).round();
+    final aspect = pageWidth / pageHeight;
+    if (aspect < w / 1536) return (math.max(1, (1536 * aspect).round()), 1536);
+    return (w, math.max(1, (w / aspect).round()));
   }
 }

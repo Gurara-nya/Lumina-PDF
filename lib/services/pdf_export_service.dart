@@ -17,9 +17,10 @@ class PdfExportService {
     required String sourcePath,
     required String documentTitle,
     required List<PdfAnnotation> annotations,
+    pdfrx.PdfPasswordProvider? passwordProvider,
     void Function(int current, int total)? onProgress,
   }) async {
-    final source = await pdfrx.PdfDocument.openFile(sourcePath);
+    final source = await pdfrx.PdfDocument.openFile(sourcePath, passwordProvider: passwordProvider);
     try {
       final out = pw.Document(title: '$documentTitle（批注图片版）', creator: 'Lumina PDF');
       final byPage = <int, List<PdfAnnotation>>{};
@@ -27,9 +28,15 @@ class PdfExportService {
         byPage.putIfAbsent(a.pageNumber, () => []).add(a);
       }
       final total = source.pages.length;
+      if (total == 0) {
+        throw StateError('文档不包含可导出的页面');
+      }
       for (var i = 0; i < total; i++) {
         final page = source.pages[i];
         onProgress?.call(i + 1, total);
+        if (page.width <= 0 || page.height <= 0) {
+          throw StateError('第 ${page.pageNumber} 页尺寸异常，无法生成图片版 PDF');
+        }
         final longest = page.width > page.height ? page.width : page.height;
         final scale = longest * 2 > 2200 ? 2200 / longest : 2.0;
         final w = (page.width * scale).round().clamp(1, 2600);
@@ -41,7 +48,9 @@ class PdfExportService {
           height: h,
           backgroundColor: 0xFFFFFFFF,
         );
-        if (image == null) continue;
+        if (image == null) {
+          throw StateError('第 ${page.pageNumber} 页渲染失败，无法生成完整图片版 PDF');
+        }
         Uint8List png;
         try {
           final recorder = ui.PictureRecorder();
@@ -57,11 +66,18 @@ class PdfExportService {
           final anns = byPage[page.pageNumber];
           if (anns != null) paintPageAnnotations(canvas, rect, anns, includeWidgets: true);
           final picture = recorder.endRecording();
-          final composed = await picture.toImage(w, h);
           try {
-            png = (await composed.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
+            final composed = await picture.toImage(w, h);
+            try {
+              final bytes = await composed.toByteData(format: ui.ImageByteFormat.png);
+              if (bytes == null) {
+                throw StateError('第 ${page.pageNumber} 页编码失败，无法生成完整图片版 PDF');
+              }
+              png = bytes.buffer.asUint8List();
+            } finally {
+              composed.dispose();
+            }
           } finally {
-            composed.dispose();
             picture.dispose();
           }
         } finally {

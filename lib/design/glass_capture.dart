@@ -3,7 +3,11 @@ part of 'glass.dart';
 /// Samples the application's own painted content before each pane. At a given
 /// depth the samples occupy separate rectangles of one GPU-resident image.
 class GlassCaptureHost extends SingleChildRenderObjectWidget {
-  const GlassCaptureHost({super.key, required super.child});
+  const GlassCaptureHost({super.key, this.enabled = true, required super.child});
+
+  /// Off, it only passes its child through. It stays in the tree either way:
+  /// adding or removing it would rebuild everything below it from scratch.
+  final bool enabled;
 
   @visibleForTesting
   static int captures = 0;
@@ -15,17 +19,47 @@ class GlassCaptureHost extends SingleChildRenderObjectWidget {
   static int composedFrames = 0;
 
   @override
-  RenderObject createRenderObject(BuildContext context) => _GlassHostBox(MediaQuery.devicePixelRatioOf(context));
+  Widget? get child => _CaptureDescendants(enabled: enabled, child: super.child);
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _GlassHostBox(MediaQuery.devicePixelRatioOf(context), enabled && !_CaptureScope.activeOf(context));
 
   @override
   void updateRenderObject(BuildContext context, RenderObject renderObject) {
-    (renderObject as _GlassHostBox).ratio = MediaQuery.devicePixelRatioOf(context);
+    (renderObject as _GlassHostBox)
+      ..ratio = MediaQuery.devicePixelRatioOf(context)
+      ..enabled = enabled && !_CaptureScope.activeOf(context);
   }
 }
 
+class _CaptureDescendants extends StatelessWidget {
+  const _CaptureDescendants({required this.enabled, required this.child});
+  final bool enabled;
+  final Widget? child;
+
+  @override
+  Widget build(BuildContext context) => _CaptureScope(
+    active: enabled || _CaptureScope.activeOf(context),
+    child: child ?? const SizedBox.shrink(),
+  );
+}
+
+class _CaptureScope extends InheritedWidget {
+  const _CaptureScope({required this.active, required super.child});
+  final bool active;
+
+  static bool activeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_CaptureScope>()?.active ?? false;
+
+  @override
+  bool updateShouldNotify(_CaptureScope oldWidget) => active != oldWidget.active;
+}
+
 class _GlassHostBox extends RenderProxyBox {
-  _GlassHostBox(this._ratio);
+  _GlassHostBox(this._ratio, this._enabled);
   double _ratio;
+  bool _enabled;
   final _handle = LayerHandle<_GlassHostLayer>();
 
   set ratio(double value) {
@@ -34,11 +68,23 @@ class _GlassHostBox extends RenderProxyBox {
     markNeedsPaint();
   }
 
+  set enabled(bool value) {
+    if (_enabled == value) return;
+    _enabled = value;
+    if (!value) _handle.layer = null;
+    markNeedsCompositingBitsUpdate();
+    markNeedsPaint();
+  }
+
   @override
-  bool get alwaysNeedsCompositing => true;
+  bool get alwaysNeedsCompositing => _enabled;
 
   @override
   void paint(PaintingContext context, Offset offset) {
+    if (!_enabled) {
+      super.paint(context, offset);
+      return;
+    }
     final host = _handle.layer ??= _GlassHostLayer();
     host.viewport = offset & size;
     host.ratio = _ratio;

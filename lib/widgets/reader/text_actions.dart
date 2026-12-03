@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
@@ -116,23 +117,26 @@ class _ActionStrip extends StatefulWidget {
 }
 
 class _ActionStripState extends State<_ActionStrip> with SingleTickerProviderStateMixin {
-  // The same lead/trail pair as the glass menu's row highlight.
-  static const _lead = SpringSpec(900, .86), _trail = SpringSpec(380, .8);
-
   late final LiquidMotion _m = LiquidMotion(vsync: this);
-  late final SpringValue _left = _m.spring(0, spec: _lead, epsilon: .05);
-  late final SpringValue _right = _m.spring(0, spec: _lead, epsilon: .05);
-  late final SpringValue _alpha = _m.spring(0, spec: LiquidSprings.hover, epsilon: .002);
+
+  /// The highlight under the pointer, gliding like the glass menu's: its
+  /// left and right edges (pixels) and strength.
+  late final _glide = GlidingHighlight(_m);
   late final SpringValue _lift = _m.spring(0, spec: LiquidSprings.lift);
   late final SpringValue _glow = _m.spring(0, spec: LiquidSprings.glowIn);
   int? _active, _pointer;
   Offset? _touch;
+
+  /// Running once a hovering mouse slips off the strip: it fades only if
+  /// the mouse stays off, so grazing the edge does not flicker.
+  Timer? _exitGrace;
 
   /// Set once a hold opened a colour menu: that menu owns the release.
   bool _handedOff = false;
 
   @override
   void dispose() {
+    _exitGrace?.cancel();
     _m.dispose();
     super.dispose();
   }
@@ -146,21 +150,17 @@ class _ActionStripState extends State<_ActionStrip> with SingleTickerProviderSta
   }
 
   void _light(int? i, {double strength = 1}) {
-    if (i != null) {
+    _exitGrace?.cancel();
+    _exitGrace = null;
+    if (i == null) {
+      _glide.leave();
+    } else {
+      if (i != _active && _active != null && _pointer != null) lightHaptic();
+      // From wherever it still shows, even after a short trip off the edge.
       final left = _ActionStrip.padding + i * widget.cellWidth;
-      final right = left + widget.cellWidth;
-      if (_active == null || _alpha.value < .02) {
-        _left.jumpTo(left);
-        _right.jumpTo(right);
-      } else if (i != _active) {
-        final forward = left > _left.target;
-        _left.animateTo(left, forward ? _trail : _lead);
-        _right.animateTo(right, forward ? _lead : _trail);
-        if (_pointer != null) lightHaptic();
-      }
+      _glide.moveTo(left, left + widget.cellWidth, strength: strength);
     }
     _active = i;
-    _alpha.animateTo(i == null ? 0 : strength, LiquidSprings.hover);
     _m
       ..reduceMotion = Motion.reduced(context)
       ..kick();
@@ -186,7 +186,7 @@ class _ActionStripState extends State<_ActionStrip> with SingleTickerProviderSta
     final i = _indexAt(e.localPosition, slop: 24);
     if (i == null) {
       _light(null);
-    } else if (i != _active || _alpha.target < 1) {
+    } else if (i != _active || _glide.alpha.target < 1) {
       _light(i);
     }
     _m.kick();
@@ -225,7 +225,12 @@ class _ActionStripState extends State<_ActionStrip> with SingleTickerProviderSta
         if (_pointer == null) _light(_indexAt(e.localPosition), strength: .65);
       },
       onExit: (_) {
-        if (_pointer == null) _light(null);
+        if (_pointer == null && _exitGrace == null) {
+          _exitGrace = Timer(const Duration(milliseconds: 150), () {
+            _exitGrace = null;
+            if (mounted && _pointer == null) _light(null);
+          });
+        }
       },
       child: Listener(
         behavior: HitTestBehavior.opaque,
@@ -239,7 +244,7 @@ class _ActionStripState extends State<_ActionStrip> with SingleTickerProviderSta
           child: AnimatedBuilder(
             animation: _m,
             builder: (context, _) {
-              final a = _alpha.value.clamp(0.0, 1.0);
+              final a = _glide.alpha.value.clamp(0.0, 1.0);
               final up = _lift.value.clamp(0.0, 1.0);
               // The lens swells inside the capsule's rim, never past it, and
               // refracts gently: a lens samples outward from its edge, and
@@ -249,9 +254,9 @@ class _ActionStripState extends State<_ActionStrip> with SingleTickerProviderSta
               final swell = _lift.value.clamp(0.0, 1.2);
               final growX = 3.0 * swell, growY = 1.5 * swell;
               final lens = Rect.fromLTRB(
-                _left.value - growX,
+                _glide.start.value - growX,
                 _ActionStrip.padding - growY,
-                math.max(_left.value, _right.value) + growX,
+                math.max(_glide.start.value, _glide.end.value) + growX,
                 _ActionStrip.padding + widget.height + growY,
               );
               final centre = (lens.center.dx - _ActionStrip.padding) / widget.cellWidth - .5;

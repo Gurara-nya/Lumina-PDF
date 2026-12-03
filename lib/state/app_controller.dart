@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
@@ -50,6 +51,8 @@ class AppController extends ChangeNotifier {
 
   /// Readers register a callback that writes pending annotations to the PDF.
   final Map<String, Future<void> Function()> _flushers = {};
+
+  final _liveBundles = <String, DocumentAnnotationBundle Function()>{};
 
   /// Annotations a reader should reveal once it is ready, by tab id.
   final Map<String, String> _focus = {};
@@ -177,6 +180,7 @@ class AppController extends ChangeNotifier {
     if (idx < 0) return;
     final tab = _tabs.removeAt(idx);
     _flushers.remove(id);
+    _liveBundles.remove(id);
     _focus.remove(id);
     if (_activeTabId == id) {
       _activeTabId = _tabs.isEmpty ? null : _tabs[idx.clamp(0, _tabs.length - 1)].id;
@@ -206,7 +210,36 @@ class AppController extends ChangeNotifier {
     );
     final path = picked?.path;
     if (picked == null || path == null || path.isEmpty) return null;
-    return openDocument(path, customTitle: picked.name, origin: origin);
+    final document = Platform.isAndroid ? await importPickedPdf(path) : path;
+    return openDocument(document, customTitle: picked.name, origin: origin);
+  }
+
+  /// Imports a picker's temporary file under a stable identity derived from its
+  /// original bytes. Reopening the same content keeps edits in its managed copy.
+  Future<String> importPickedPdf(String path) async {
+    final dir = await storage.subDir('imported_pdfs');
+    final temp = File(p.join(dir.path, '${_uuid.v4()}.tmp'));
+    try {
+      await File(path).openRead().pipe(temp.openWrite());
+      final hash = await sha256.bind(temp.openRead()).first;
+      final dest = File(p.join(dir.path, '$hash.pdf'));
+      // Concurrent imports are serialized at publication. A second import
+      // must never replace a file that may already have local annotations.
+      return await _publishImport(temp, dest);
+    } finally {
+      if (await temp.exists()) await temp.delete();
+    }
+  }
+
+  Future<void> _importQueue = Future.value();
+
+  Future<String> _publishImport(File temp, File dest) {
+    final published = _importQueue.then((_) async {
+      if (!await dest.exists()) await temp.rename(dest.path);
+      return dest.path;
+    });
+    _importQueue = published.then<void>((_) {}, onError: (Object _) {});
+    return published;
   }
 
   Future<OpenDocumentTab> openSamplePdf({Rect? origin}) async {
@@ -295,6 +328,7 @@ class AppController extends ChangeNotifier {
       final writable = prepared.canWriteAnnotations && await files.isWritable(tab.path);
       result = tab.copyWith(
         renderPath: prepared.renderPath,
+        sourceSignature: prepared.sourceSignature,
         embedded: prepared.embedded,
         initialBundle: saved,
         initialPage: startPage ?? saved.lastPage,
@@ -327,6 +361,7 @@ class AppController extends ChangeNotifier {
       await files.discardRenderCopy(snapshot!.renderPath);
     }
     if (index >= 0) {
+      result = result.copyWith(title: _tabs[index].title);
       _tabs[index] = result;
       _notify(workspace: true, library: true);
     }
@@ -339,6 +374,22 @@ class AppController extends ChangeNotifier {
     try {
       await openDocument(path);
     } catch (_) {}
+  }
+
+  Future<List<OpenDocumentTab>> openExternalPaths(List<String> paths) async {
+    final seen = <String>{};
+    final opened = <OpenDocumentTab>[];
+    for (final path in paths) {
+      if (p.extension(path).toLowerCase() != '.pdf') continue;
+      final normalized = p.normalize(p.absolute(path));
+      if (!seen.add(p.canonicalize(normalized))) continue;
+      try {
+        opened.add(await openDocument(normalized));
+      } on FileSystemException {
+        // A missing item must not prevent the remaining documents opening.
+      }
+    }
+    return opened;
   }
 
   // --------------------------------------------------------------- library
@@ -386,9 +437,104 @@ class AppController extends ChangeNotifier {
   Future<void> renameRecent(String filePath, String title) async {
     final idx = _recents.indexWhere((d) => _same(d.path, filePath));
     if (idx < 0 || title.trim().isEmpty) return;
-    _recents[idx] = _recents[idx].copyWith(title: title.trim());
-    _notify(library: true);
+    final name = title.trim();
+    _recents[idx] = _recents[idx].copyWith(title: name);
+    final tab = _tabs.indexWhere((t) => _same(t.path, filePath));
+    if (tab >= 0) _tabs[tab] = _tabs[tab].copyWith(title: name);
+    _notify(library: true, workspace: tab >= 0);
     await storage.saveRecentDocuments(_recents);
+  }
+
+  final _relocating = <String>{};
+
+  Future<bool> relocateRecent(String oldPath, String newPath) async {
+    final destination = p.normalize(newPath);
+    final paths = {p.canonicalize(oldPath), p.canonicalize(destination)};
+    if (_relocating.any(paths.contains)) return false;
+    _relocating.addAll(paths);
+    try {
+      final stat = await File(destination).stat();
+      if (stat.type != FileSystemEntityType.file) return false;
+      final same = _same(oldPath, destination);
+      bool conflicts() => !same && (_recents.any((d) => _same(d.path, destination)) ||
+          _tabs.any((t) => _same(t.path, destination)));
+      if (conflicts() || !_recents.any((d) => _same(d.path, oldPath))) return false;
+      final reader = _tabs.where((t) => _same(t.path, oldPath)).firstOrNull;
+      if (!same && reader != null) {
+        final live = liveBundleFor(oldPath);
+        if (live != null) {
+          await storage.saveBundle(oldPath, live);
+        } else {
+          await _flushers[reader.id]?.call();
+        }
+      }
+      if (!await storage.migrateBundle(oldPath, destination) || conflicts()) return false;
+
+      final index = _recents.indexWhere((d) => _same(d.path, oldPath));
+      if (index < 0) return false;
+      final previous = _recents[index];
+      final relocated = previous.copyWith(path: destination, fileSizeBytes: stat.size);
+      _recents[index] = relocated;
+      try {
+        await storage.saveRecentDocuments(_recents);
+      } catch (_) {
+        final current = _recents.indexWhere((d) => _same(d.path, destination));
+        if (current >= 0) {
+          _recents[current] = _recents[current].copyWith(path: previous.path, fileSizeBytes: previous.fileSizeBytes);
+        }
+        rethrow;
+      }
+      final oldTab = _tabs.where((tab) => _same(tab.path, oldPath)).firstOrNull;
+      if (!same && oldTab != null) {
+        await _reopenRelocated(oldTab, relocated);
+      } else {
+        _notify(library: true);
+      }
+      try {
+        await thumbnails.clearForPath(oldPath);
+      } on FileSystemException {
+        // A locked old cover is expendable. The document has already moved.
+      }
+      return true;
+    } finally {
+      _relocating.removeAll(paths);
+    }
+  }
+
+  Future<void> _reopenRelocated(OpenDocumentTab old, RecentDocument recent) async {
+    // Reader controllers bind to a path for their lifetime. A new ID also
+    // keeps the old widget's delayed unregister/dispose off the new reader.
+    final live = liveBundleFor(old.path);
+    final replacement = OpenDocumentTab(id: _uuid.v4(), path: recent.path, title: old.title,
+        initialPage: live?.lastPage ?? recent.lastPage);
+    final index = _tabs.indexOf(old);
+    _tabs[index] = replacement;
+    if (_activeTabId == old.id) _activeTabId = replacement.id;
+    _flushers.remove(old.id);
+    _liveBundles.remove(old.id);
+    _focus.remove(old.id);
+    final render = old.renderPath;
+    if (render != null) {
+      Future<void>.delayed(const Duration(seconds: 4), () => files.discardRenderCopy(render));
+    }
+    final prepared = () async {
+      if (live != null) await storage.saveBundle(recent.path, live);
+      return _prepareTab(replacement, recent, recent.isSample, recent.lastOpenedAt);
+    }();
+    _opening[replacement.id] = prepared;
+    _notify(library: true, workspace: true);
+    try {
+      await prepared;
+    } catch (e) {
+      final at = _tabs.indexWhere((t) => t.id == replacement.id);
+      if (at >= 0) {
+        _tabs[at] = replacement.copyWith(status: TabStatus.failed, error: e.toString());
+        _notify(workspace: true);
+      }
+      rethrow;
+    } finally {
+      _opening.remove(replacement.id);
+    }
   }
 
   Future<RecentDocument?> removeRecent(String filePath) async {
@@ -426,13 +572,14 @@ class AppController extends ChangeNotifier {
         LibraryFilter.reading => d.pageCount > 0 && !d.finished && d.lastPage > 1,
       };
     }).toList();
-    switch (_prefs.librarySort) {
-      case LibrarySort.recent:
-        break;
-      case LibrarySort.name:
-        list.sort((a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()));
-      case LibrarySort.progress:
-        list.sort((a, b) => b.progress.compareTo(a.progress));
+    if (_prefs.librarySort != LibrarySort.recent) {
+      list.sort((a, b) {
+        if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+        final order = _prefs.librarySort == LibrarySort.name
+            ? a.title.toLowerCase().compareTo(b.title.toLowerCase())
+            : b.progress.compareTo(a.progress);
+        return order != 0 ? order : b.lastOpenedAt.compareTo(a.lastOpenedAt);
+      });
     }
     return list;
   }
@@ -459,18 +606,34 @@ class AppController extends ChangeNotifier {
   /// The file to give the share sheet for the document at [path]: the PDF
   /// itself once Lumina's marks are written into it, otherwise an annotated
   /// copy. An open reader writes its pending marks first.
-  Future<String> shareablePdf(String path, {required String title}) async {
-    for (final tab in _tabs) {
-      if (_same(tab.path, path)) await _flushers[tab.id]?.call();
-    }
-    final bundle = await storage.loadBundleOrNull(path);
-    if (bundle == null || bundle.annotations.isEmpty || (!bundle.pdfDirty && !bundle.detached)) return path;
+  Future<String> shareablePdf(String path, {required String title}) async =>
+      (await prepareShareablePdf(path, title: title)).path;
+
+  Future<({String path, bool usedFallback, String? error})> prepareShareablePdf(
+    String path, {required String title}
+  ) async {
     try {
+      final tab = _tabs.where((t) => _same(t.path, path)).firstOrNull;
+      if (tab != null) await _flushers[tab.id]?.call();
+      final bundle = liveBundleFor(path) ?? await storage.loadBundleOrNull(path);
+      if (bundle == null || (!bundle.pdfDirty && !bundle.detached)) {
+        return (path: path, usedFallback: false, error: null);
+      }
       final name = title.toLowerCase().endsWith('.pdf') ? title : '$title.pdf';
-      return await files.shareCopy(path, bundle.annotations, author: _prefs.effectiveAuthor, fileName: name);
-    } catch (_) {
-      return path;
+      final copy = await files.shareCopy(path, bundle.annotations, author: _prefs.effectiveAuthor, fileName: name);
+      return (path: copy, usedFallback: false, error: null);
+    } catch (e) {
+      return (path: path, usedFallback: true, error: e.toString());
     }
+  }
+
+  void registerLiveBundle(String tabId, DocumentAnnotationBundle Function() getter) => _liveBundles[tabId] = getter;
+
+  void unregisterLiveBundle(String tabId) => _liveBundles.remove(tabId);
+
+  DocumentAnnotationBundle? liveBundleFor(String path) {
+    final tab = _tabs.where((t) => _same(t.path, path)).firstOrNull;
+    return tab == null ? null : _liveBundles[tab.id]?.call();
   }
 
   // -------------------------------------------------------------- activity

@@ -124,8 +124,8 @@ class DocumentAnnotationBundle {
   /// annotation is encoded once and reused by later saves. A save after adding
   /// one mark then encodes that mark only, instead of every stroke of a heavily
   /// annotated document on the UI isolate.
-  String encode() {
-    final header = jsonEncode(_header());
+  String encode({String? sourcePath}) {
+    final header = jsonEncode({..._header(), 'sourcePath': ?sourcePath});
     final out = StringBuffer(header.substring(0, header.length - 1))..write(',"annotations":[');
     for (var i = 0; i < annotations.length; i++) {
       final a = annotations[i];
@@ -137,20 +137,22 @@ class DocumentAnnotationBundle {
   }
 
   factory DocumentAnnotationBundle.fromJson(Map<String, dynamic> json) {
-    final parsed = <PdfAnnotation>[];
-    for (final item in json['annotations'] as List<dynamic>? ?? const []) {
-      if (item is Map<String, dynamic>) {
-        try {
-          parsed.add(PdfAnnotation.fromJson(item));
-        } catch (_) {}
+    List<T> entries<T>(String field, T Function(Map<String, dynamic>) decode) {
+      final parsed = <T>[];
+      for (final item in json[field] as List<dynamic>? ?? const []) {
+        if (item is Map<String, dynamic>) {
+          try {
+            parsed.add(decode(item));
+          } on Object {
+            // A malformed record must not discard the other records in this file.
+          }
+        }
       }
+      return parsed;
     }
     return DocumentAnnotationBundle(
-      annotations: parsed,
-      bookmarks: (json['bookmarks'] as List<dynamic>? ?? const [])
-          .whereType<Map<String, dynamic>>()
-          .map(DocumentBookmark.fromJson)
-          .toList(),
+      annotations: entries('annotations', PdfAnnotation.fromJson),
+      bookmarks: entries('bookmarks', DocumentBookmark.fromJson),
       lastPage: (json['lastPage'] as num?)?.toInt() ?? 1,
       updatedAt: DateTime.tryParse(json['updatedAt'] as String? ?? '') ?? DateTime.now(),
       embeddedHash: json['embeddedHash'] as String?,
@@ -191,6 +193,7 @@ class RecentDocument {
   bool get finished => pageCount > 0 && lastPage >= pageCount;
 
   RecentDocument copyWith({
+    String? path,
     String? title,
     DateTime? lastOpenedAt,
     int? lastPage,
@@ -201,7 +204,7 @@ class RecentDocument {
     bool? isSample,
   }) {
     return RecentDocument(
-      path: path,
+      path: path ?? this.path,
       title: title ?? this.title,
       lastOpenedAt: lastOpenedAt ?? this.lastOpenedAt,
       lastPage: lastPage ?? this.lastPage,
@@ -249,6 +252,7 @@ class OpenDocumentTab {
     required this.title,
     this.initialPage = 1,
     this.renderPath,
+    this.sourceSignature,
     this.embedded = EmbeddedAnnotations.empty,
     this.initialBundle,
     this.status = TabStatus.preparing,
@@ -265,6 +269,7 @@ class OpenDocumentTab {
 
   /// Private copy rendered by PDFium.
   final String? renderPath;
+  final String? sourceSignature;
   final EmbeddedAnnotations embedded;
   final DocumentAnnotationBundle? initialBundle;
   final TabStatus status;
@@ -274,6 +279,8 @@ class OpenDocumentTab {
   final bool canWrite;
 
   OpenDocumentTab copyWith({
+    String? title,
+    String? sourceSignature,
     String? renderPath,
     EmbeddedAnnotations? embedded,
     DocumentAnnotationBundle? initialBundle,
@@ -285,7 +292,8 @@ class OpenDocumentTab {
     return OpenDocumentTab(
       id: id,
       path: path,
-      title: title,
+      title: title ?? this.title,
+      sourceSignature: sourceSignature ?? this.sourceSignature,
       initialPage: initialPage ?? this.initialPage,
       renderPath: renderPath ?? this.renderPath,
       embedded: embedded ?? this.embedded,

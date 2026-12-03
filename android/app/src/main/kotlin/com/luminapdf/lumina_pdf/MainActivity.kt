@@ -18,9 +18,11 @@ import java.util.concurrent.Executors
 
 /** Import provider streams off the platform thread; publish completed files in intent order. */
 class MainActivity : FlutterActivity() {
+    private data class PendingImport(val path: String, val migratedFrom: String? = null)
+
     private val imports = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
-    private val pending = ArrayDeque<String>()
+    private val pending = ArrayDeque<PendingImport>()
     private var channel: MethodChannel? = null
     private var listening = false
     private var sending = false
@@ -62,25 +64,40 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun enqueue(intent: Intent?) {
-        val uri = when (intent?.action) {
-            Intent.ACTION_VIEW -> intent.data
-            Intent.ACTION_SEND -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        val uris: List<Uri> = when (intent?.action) {
+            Intent.ACTION_VIEW -> listOfNotNull(intent.data)
+            Intent.ACTION_SEND -> listOfNotNull(
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+            )
+            Intent.ACTION_SEND_MULTIPLE -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java) ?: emptyList()
             } else {
                 @Suppress("DEPRECATION")
-                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) ?: emptyList()
             }
-            else -> null
-        } ?: return
-        imports.execute {
-            try {
-                val path = if (uri.scheme == "file") uri.path else importContent(uri)
-                if (path != null) main.post {
-                    if (!isDestroyed) { pending.addLast(path); deliverNext() }
-                }
-            } catch (_: Exception) {
-                main.post {
-                    if (!isDestroyed) Toast.makeText(this, "无法读取分享的 PDF", Toast.LENGTH_SHORT).show()
+            else -> emptyList()
+        }
+        if (uris.isEmpty()) return
+        for (uri in uris) {
+            imports.execute {
+                try {
+                    val imported = if (uri.scheme == "file") {
+                        uri.path?.let { PendingImport(it) }
+                    } else {
+                        importContent(uri)
+                    }
+                    if (imported != null) main.post {
+                        if (!isDestroyed) { pending.addLast(imported); deliverNext() }
+                    }
+                } catch (_: Exception) {
+                    main.post {
+                        if (!isDestroyed) Toast.makeText(this, "无法读取分享的 PDF", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -89,9 +106,14 @@ class MainActivity : FlutterActivity() {
     private fun deliverNext() {
         val outbound = channel ?: return
         if (!listening || sending || pending.isEmpty()) return
-        val path = pending.removeFirst()
+        val item = pending.removeFirst()
         sending = true
-        outbound.invokeMethod("openFile", path, object : MethodChannel.Result {
+        val payload: Any = if (item.migratedFrom != null) {
+            mapOf("path" to item.path, "migratedFrom" to item.migratedFrom)
+        } else {
+            item.path
+        }
+        outbound.invokeMethod("openFile", payload, object : MethodChannel.Result {
             private fun finished() { sending = false; deliverNext() }
             override fun success(result: Any?) = finished()
             override fun error(code: String, message: String?, details: Any?) = finished()
@@ -99,8 +121,10 @@ class MainActivity : FlutterActivity() {
         })
     }
 
-    private fun importContent(uri: Uri): String {
-        val importsDir = File(cacheDir, "opened").apply { mkdirs() }
+    private fun importContent(uri: Uri): PendingImport {
+        // Store imported documents in permanent app-private filesDir rather than
+        // cacheDir so clearing cache or low-storage eviction never destroys user PDFs.
+        val importsDir = File(filesDir, "opened").apply { mkdirs() }
         val tmp = File.createTempFile("import-", ".part", importsDir)
         try {
             val name = displayName(uri)?.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
@@ -114,10 +138,29 @@ class MainActivity : FlutterActivity() {
             }
             val key = digest.digest().joinToString("") { "%02x".format(it) }
             val destination = File(importsDir, key).apply { mkdirs() }
-            val file = File(destination, if (name.endsWith(".pdf", ignoreCase = true)) name else "$name.pdf")
+            val safeName = if (name.endsWith(".pdf", ignoreCase = true)) name else "$name.pdf"
+            val file = File(destination, safeName)
+            val legacy = File(File(File(cacheDir, "opened"), key), safeName)
+            var migratedFrom: String? = null
+            // Atomically migrate any legacy v1.2.x copy from cacheDir via a unique
+            // temp file so a mid-copy disk-full never leaves a half-written target.
+            if (!file.isFile && legacy.isFile) {
+                val migTmp = File.createTempFile("migrate-", ".part", destination)
+                try {
+                    legacy.inputStream().buffered().use { input ->
+                        migTmp.outputStream().buffered().use { output -> input.copyTo(output, 64 * 1024) }
+                    }
+                    if (!file.isFile && !migTmp.renameTo(file)) {
+                        error("Cannot publish migrated import")
+                    }
+                    migratedFrom = legacy.absolutePath
+                } finally {
+                    migTmp.delete()
+                }
+            }
             // Reopening identical provider content keeps edits to its existing local copy.
             if (!file.isFile && !tmp.renameTo(file)) error("Cannot publish import")
-            return file.absolutePath
+            return PendingImport(file.absolutePath, migratedFrom)
         } finally {
             tmp.delete()
         }

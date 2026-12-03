@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
@@ -37,10 +39,12 @@ class AnnotationsScreen extends StatefulWidget {
 class _AnnotationsScreenState extends State<AnnotationsScreen> {
   late Future<List<_DocumentMarks>> _data = _load();
   String _query = '';
+  final _search = TextEditingController();
 
   /// Document paths in the order last shown.
   List<String>? _order;
   String? _activeTab;
+  late ShellPage _page = app.page;
 
   AppController get app => widget.app;
 
@@ -54,6 +58,7 @@ class _AnnotationsScreenState extends State<AnnotationsScreen> {
   @override
   void dispose() {
     app.workspace.removeListener(_onWorkspace);
+    _search.dispose();
     super.dispose();
   }
 
@@ -61,8 +66,12 @@ class _AnnotationsScreenState extends State<AnnotationsScreen> {
     final active = app.activeTabId;
     final leftReader = _activeTab != null && active == null;
     _activeTab = active;
-    // Marks may have been added or edited in the reader.
-    if (leftReader && mounted) {
+    // The page is kept while other tabs show: coming back to it, read again
+    // what may have changed meanwhile (skip disk reads while hidden offstage).
+    final shown = _page != ShellPage.annotations && app.page == ShellPage.annotations;
+    _page = app.page;
+    final visible = active == null && app.page == ShellPage.annotations;
+    if (visible && (leftReader || shown) && mounted) {
       setState(() {
         _data = _load(keepOrder: true);
       });
@@ -70,10 +79,28 @@ class _AnnotationsScreenState extends State<AnnotationsScreen> {
   }
 
   Future<List<_DocumentMarks>> _load({bool keepOrder = false}) async {
-    // Every document's sidecar is read at once (large ones decode in their
-    // own isolates) rather than one after another.
+    // Prefer live in-memory bundles for open readers so newly added marks
+    // appear immediately before the sidecar debounce settles; read closed
+    // documents with bounded concurrency to avoid spawning dozens of isolates.
     final docs = app.recentDocuments;
-    final bundles = await Future.wait([for (final d in docs) app.storage.loadBundleOrNull(d.path)]);
+    final bundles = List<DocumentAnnotationBundle?>.filled(docs.length, null);
+    final toRead = <int>[];
+    for (var i = 0; i < docs.length; i++) {
+      final live = app.liveBundleFor(docs[i].path);
+      if (live != null) {
+        bundles[i] = live;
+      } else {
+        toRead.add(i);
+      }
+    }
+    const batchSize = 6;
+    for (var start = 0; start < toRead.length; start += batchSize) {
+      final slice = toRead.sublist(start, math.min(start + batchSize, toRead.length));
+      final loaded = await Future.wait([for (final i in slice) app.storage.loadBundleOrNull(docs[i].path)]);
+      for (var j = 0; j < slice.length; j++) {
+        bundles[slice[j]] = loaded[j];
+      }
+    }
     final out = <_DocumentMarks>[
       for (var i = 0; i < docs.length; i++)
         if (bundles[i] case final b? when b.annotations.isNotEmpty) (docs[i], b),
@@ -103,7 +130,41 @@ class _AnnotationsScreenState extends State<AnnotationsScreen> {
 
   Future<void> _open(RecentDocument d, {PdfAnnotation? at, Rect? origin}) async {
     if (!await File(d.path).exists()) {
-      if (mounted) AppToast.show(context, '找不到“${d.title}”，文件可能已被移动或删除', kind: ToastKind.warning);
+      if (!mounted) return;
+      final relocate = await showAppAlert<bool>(
+        context: context,
+        title: '找不到文件',
+        message: '“${d.title}”可能已被移动或删除。\n${d.path}',
+        actions: const [AlertAction('取消', false), AlertAction('重新定位…', true, preferred: true)],
+      );
+      if (relocate != true || !mounted) return;
+      final picked = await FilePicker.pickFile(
+        dialogTitle: '重新定位“${d.title}”',
+        type: FileType.custom,
+        allowedExtensions: const ['pdf'],
+      );
+      final nextPath = picked?.path;
+      if (picked == null || nextPath == null || nextPath.isEmpty || !mounted) return;
+      final resolvedPath = Platform.isAndroid ? await app.importPickedPdf(nextPath) : nextPath;
+      if (!mounted) return;
+      final ok = await app.relocateRecent(d.path, resolvedPath);
+      if (!mounted) return;
+      if (!ok) {
+        AppToast.show(context, '无法重新定位：目标文件无效或已在书架中', kind: ToastKind.warning);
+        return;
+      }
+      _refresh();
+      final updated = app.recentDocuments.where((doc) => p.equals(doc.path, p.normalize(resolvedPath))).firstOrNull;
+      if (updated != null) {
+        await app.openDocument(
+          updated.path,
+          customTitle: updated.title,
+          isSample: updated.isSample,
+          origin: origin,
+          focusAnnotation: at?.id,
+          focusPage: at?.pageNumber,
+        );
+      }
       return;
     }
     try {
@@ -156,6 +217,17 @@ class _AnnotationsScreenState extends State<AnnotationsScreen> {
     }
   }
 
+  static List<PdfAnnotation> _matchingMarks(RecentDocument doc, DocumentAnnotationBundle bundle, String q) {
+    final titleHit = q.isNotEmpty && doc.title.toLowerCase().contains(q);
+    final anns = bundle.annotations.where((a) {
+      if (q.isEmpty || titleHit) return true;
+      final quote = a is TextMarkupAnnotation ? a.quotedText : '';
+      return '${a.summaryText} $quote ${a.comment}'.toLowerCase().contains(q);
+    }).toList()
+      ..sort((a, b) => a.pageNumber.compareTo(b.pageNumber));
+    return anns;
+  }
+
   @override
   Widget build(BuildContext context) {
     final margin = Insets.page(context, maxContent: 1040);
@@ -163,6 +235,10 @@ class _AnnotationsScreenState extends State<AnnotationsScreen> {
       future: _data,
       builder: (context, snap) {
         final data = snap.data ?? const [];
+        final filtered = [
+          for (final (doc, bundle) in data)
+            if (_matchingMarks(doc, bundle, _query) case final matches when matches.isNotEmpty) (doc, bundle, matches),
+        ];
         final total = data.fold<int>(0, (s, e) => s + e.$2.annotations.length);
         return RefreshIndicator(
           onRefresh: () async {
@@ -181,10 +257,21 @@ class _AnnotationsScreenState extends State<AnnotationsScreen> {
                 padding: EdgeInsets.fromLTRB(margin, 0, margin, 12),
                 sliver: SliverToBoxAdapter(
                   child: TextField(
+                    controller: _search,
                     onChanged: (v) => setState(() => _query = v.trim().toLowerCase()),
                     decoration: InputDecoration(
-                      hintText: '搜索所有批注、引用与便签',
+                      hintText: '搜索文档名、批注、引用与便签',
                       prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                      suffixIcon: _query.isEmpty
+                          ? null
+                          : IconButton(
+                              tooltip: '清空搜索',
+                              icon: const Icon(Icons.close_rounded, size: 18),
+                              onPressed: () {
+                                _search.clear();
+                                setState(() => _query = '');
+                              },
+                            ),
                       fillColor: context.colors.level(context.raisedSurfaceLevel),
                       border: OutlineInputBorder(borderRadius: Corners.all(Corners.pill), borderSide: BorderSide.none),
                       enabledBorder: OutlineInputBorder(borderRadius: Corners.all(Corners.pill), borderSide: BorderSide.none),
@@ -215,19 +302,38 @@ class _AnnotationsScreenState extends State<AnnotationsScreen> {
                     ),
                   ),
                 )
+              else if (filtered.isEmpty)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.only(bottom: 120),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const IconWell(icon: Icons.search_off_rounded, size: 56),
+                          const SizedBox(height: 14),
+                          Text('没有匹配的批注', style: context.text.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                          const SizedBox(height: 6),
+                          Text('换个关键词试试，或清空搜索查看全部 $total 条批注。', style: context.text.bodySmall),
+                        ],
+                      ),
+                    ),
+                  ),
+                )
               else
                 SliverPadding(
                   padding: EdgeInsets.fromLTRB(margin, 0, margin, 140),
                   sliver: SliverList.separated(
-                    itemCount: data.length,
+                    itemCount: filtered.length,
                     separatorBuilder: (_, _) => const SizedBox(height: 14),
                     itemBuilder: (context, i) {
-                      final (doc, bundle) = data[i];
+                      final (doc, bundle, matches) = filtered[i];
                       return _DocumentAnnotations(
                         key: ValueKey(doc.path),
                         doc: doc,
                         bundle: bundle,
-                        query: _query,
+                        matches: matches,
                         onOpen: (origin) => _open(doc, origin: origin),
                         onOpenAnnotation: (a, origin) => _open(doc, at: a, origin: origin),
                         onExport: (copy) => _export(doc, bundle, copy: copy),
@@ -250,7 +356,7 @@ class _DocumentAnnotations extends StatefulWidget {
     super.key,
     required this.doc,
     required this.bundle,
-    required this.query,
+    required this.matches,
     required this.onOpen,
     required this.onOpenAnnotation,
     required this.onExport,
@@ -260,7 +366,7 @@ class _DocumentAnnotations extends StatefulWidget {
 
   final RecentDocument doc;
   final DocumentAnnotationBundle bundle;
-  final String query;
+  final List<PdfAnnotation> matches;
   final ValueChanged<Rect> onOpen;
   final void Function(PdfAnnotation annotation, Rect origin) onOpenAnnotation;
   final ValueChanged<bool> onExport;
@@ -276,13 +382,7 @@ class _DocumentAnnotationsState extends State<_DocumentAnnotations> {
 
   @override
   Widget build(BuildContext context) {
-    final q = widget.query;
-    final anns = widget.bundle.annotations.where((a) {
-      if (q.isEmpty) return true;
-      final quote = a is TextMarkupAnnotation ? a.quotedText : '';
-      return '${a.summaryText} $quote ${a.comment}'.toLowerCase().contains(q);
-    }).toList()
-      ..sort((a, b) => a.pageNumber.compareTo(b.pageNumber));
+    final anns = widget.matches;
     if (anns.isEmpty) return const SizedBox.shrink();
     final shown = _expanded ? anns : anns.take(4).toList();
     final scheme = context.scheme;

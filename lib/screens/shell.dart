@@ -180,6 +180,12 @@ class _WorkspaceStageState extends State<_WorkspaceStage> with TickerProviderSta
   bool _entering = false;
   final _shelfSnapshot = SnapshotController();
 
+  /// A closing reader shrinks back into its card as a still image: its page
+  /// and glass would otherwise be redrawn and re-sampled on every frame.
+  final _readerSnapshots = <String, SnapshotController>{};
+
+  SnapshotController _readerSnapshot(String id) => _readerSnapshots.putIfAbsent(id, SnapshotController.new);
+
   AppController get app => widget.app;
 
   @override
@@ -192,6 +198,8 @@ class _WorkspaceStageState extends State<_WorkspaceStage> with TickerProviderSta
 
   void _onBackGesture() {
     final g = app.readerBack;
+    final shown = _shownTab;
+    if (shown != null && !Motion.reduced(context)) _readerSnapshot(shown).allowSnapshotting = g.active || g.committed;
     if (g.active) {
       _back.value = g.progress;
     } else if (!g.committed && _back.value != 0) {
@@ -219,7 +227,10 @@ class _WorkspaceStageState extends State<_WorkspaceStage> with TickerProviderSta
       _back.value = 0;
       _origin = _toLocal(app.launchOrigin.value);
       _entering = !reduced;
-      _shelfSnapshot.allowSnapshotting = !reduced && Theme.of(context).platform == TargetPlatform.android;
+      _shelfSnapshot.allowSnapshotting = !reduced;
+      for (final snapshot in _readerSnapshots.values) {
+        snapshot.allowSnapshotting = false;
+      }
     }
     if (active != null && active != _shownTab) {
       if (!starting && _shownTab != null && !reduced) {
@@ -251,9 +262,12 @@ class _WorkspaceStageState extends State<_WorkspaceStage> with TickerProviderSta
     } else {
       _entering = false;
       _shelfSnapshot.allowSnapshotting = false;
+      final closing = _shownTab;
+      if (closing != null) _readerSnapshot(closing).allowSnapshotting = true;
       _t
           .animateWith(SpringSimulation(SpringDescription.withDampingRatio(mass: 1, stiffness: 340, ratio: 1), _t.value, 0, _t.velocity))
           .whenComplete(() {
+            if (closing != null) _readerSnapshots[closing]?.allowSnapshotting = false;
             if (mounted && _lastTarget == 0) setState(() {});
           });
     }
@@ -271,6 +285,9 @@ class _WorkspaceStageState extends State<_WorkspaceStage> with TickerProviderSta
   void dispose() {
     app.readerBack.removeListener(_onBackGesture);
     _shelfSnapshot.dispose();
+    for (final snapshot in _readerSnapshots.values) {
+      snapshot.dispose();
+    }
     _t.dispose();
     _back.dispose();
     _swap.dispose();
@@ -280,20 +297,24 @@ class _WorkspaceStageState extends State<_WorkspaceStage> with TickerProviderSta
   @override
   Widget build(BuildContext context) {
     final tabs = app.openTabs;
-    final page = switch (app.page) {
-      ShellPage.library => LibraryScreen(key: const ValueKey('library'), app: app),
-      ShellPage.annotations => AnnotationsScreen(key: const ValueKey('annotations'), app: app),
-      ShellPage.settings => SettingsScreen(key: const ValueKey('settings'), app: app),
-    };
+    for (final id in _readerSnapshots.keys.where((id) => !tabs.any((tab) => tab.id == id)).toList()) {
+      _readerSnapshots.remove(id)!.dispose();
+    }
     final home = FoldWorkspace(
-      primary: (context, _) => DirectionalSwitcher(index: app.page.index, child: page),
+      primary: (context, _) => PageDeck(
+        index: app.page.index,
+        builder: (context, i) => switch (ShellPage.values[i]) {
+          ShellPage.library => LibraryScreen(key: const ValueKey('library'), app: app),
+          ShellPage.annotations => AnnotationsScreen(key: const ValueKey('annotations'), app: app),
+          ShellPage.settings => SettingsScreen(key: const ValueKey('settings'), app: app),
+        },
+      ),
       companion: (context, _) => app.page == ShellPage.library ? AnnotationsScreen(app: app) : LibraryScreen(app: app),
     );
     // The shelf is stationary during the reader's entrance. Retain its pixels
-    // on Android to avoid drawing the book covers and their glass every frame.
-    final shelfSurface = Theme.of(context).platform == TargetPlatform.android
-        ? SnapshotWidget(controller: _shelfSnapshot, mode: SnapshotMode.permissive, autoresize: true, child: home)
-        : home;
+    // so the covers and their glass are not drawn (and the reader's glass
+    // does not re-sample them) on every frame.
+    final shelfSurface = SnapshotWidget(controller: _shelfSnapshot, mode: SnapshotMode.permissive, autoresize: true, child: home);
     final readers = {
       for (final tab in tabs)
         tab.id: ReaderScreen(
@@ -331,28 +352,33 @@ class _WorkspaceStageState extends State<_WorkspaceStage> with TickerProviderSta
               radius = math.max(radius, 32 * b);
             }
             final readerCoversShell = readerVisible && t >= 1 && b == 0 && rect == full && radius == 0;
+            final behind = _entering ? 0.0 : t.clamp(0.0, 1.0);
             return Stack(
               children: [
-                // Shell page: recedes as the reader comes forward.
+                // Shell page: recedes as the reader comes forward. It stays
+                // still and is dimmed from above: scaling or fading the page
+                // itself would have every glass card on it re-sampled on
+                // every frame of the reader closing.
                 Positioned.fill(
                   child: Offstage(
                     offstage: readerCoversShell,
                     child: IgnorePointer(
                       ignoring: t > 0.5,
-                      child: TickerMode(
-                        enabled: t < 0.999,
-                        child: Transform.scale(
-                          scale: _entering ? 1 : 1 - 0.04 * t.clamp(0.0, 1.0),
-                          child: Opacity(opacity: _entering ? 1 : (1 - t * 0.6).clamp(0.0, 1.0), child: shelfSurface),
-                        ),
-                      ),
+                      child: TickerMode(enabled: t < 0.999, child: shelfSurface),
                     ),
                   ),
                 ),
-                if (!readerCoversShell && !_entering)
+                if (!readerCoversShell && behind > 0)
                   Positioned.fill(
                     child: IgnorePointer(
-                      child: ColoredBox(color: Colors.black.withValues(alpha: 0.18 * t.clamp(0.0, 1.0))),
+                      child: ColoredBox(
+                        // The page colour at 60 %, as the old fade of the
+                        // page, then the dimming over it.
+                        color: Color.alphaBlend(
+                          Colors.black.withValues(alpha: 0.18 * behind),
+                          context.colors.page.withValues(alpha: 0.6 * behind),
+                        ),
+                      ),
                     ),
                   ),
                 for (final tab in [...tabs.where((tab) => tab.id != _shownTab), ...tabs.where((tab) => tab.id == _shownTab)])
@@ -421,7 +447,15 @@ class _WorkspaceStageState extends State<_WorkspaceStage> with TickerProviderSta
               transform: _entering ? Matrix4.identity() : transform,
               child: ClipRSuperellipse(
                 borderRadius: BorderRadius.circular(visible && !_entering ? radius / math.max(0.3, math.min(scaleX, scaleY)) : 0),
-                child: Opacity(opacity: visible && !_entering ? Curves.easeOut.transform(t.clamp(0.0, 1.0)) * fade : 1, child: reader),
+                child: Opacity(
+                  opacity: visible && !_entering ? Curves.easeOut.transform(t.clamp(0.0, 1.0)) * fade : 1,
+                  child: SnapshotWidget(
+                    controller: _readerSnapshot(tab.id),
+                    mode: SnapshotMode.permissive,
+                    autoresize: true,
+                    child: reader,
+                  ),
+                ),
               ),
             ),
           ),

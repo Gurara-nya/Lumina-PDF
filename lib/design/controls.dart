@@ -33,11 +33,7 @@ GestureRecognizerFactory<TapGestureRecognizer> liquidTapRecognizer(
   GestureTapUpCallback? onSecondaryTapUp,
 }) {
   return GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
-    () => TapGestureRecognizer(
-      debugOwner: owner,
-      preAcceptSlopTolerance: kLiquidTapSlop,
-      postAcceptSlopTolerance: kLiquidTapSlop,
-    ),
+    () => TapGestureRecognizer(debugOwner: owner, preAcceptSlopTolerance: kLiquidTapSlop, postAcceptSlopTolerance: kLiquidTapSlop),
     (r) => r
       ..onTap = onTap
       ..onTapCancel = onTapCancel
@@ -220,12 +216,7 @@ class _ElasticPressState extends State<ElasticPress> with SingleTickerProviderSt
         child: RawGestureDetector(
           behavior: HitTestBehavior.opaque,
           gestures: {
-            if (clickable)
-              TapGestureRecognizer: liquidTapRecognizer(
-                this,
-                onTap: widget.onTap,
-                onSecondaryTapUp: widget.onSecondaryTapUp,
-              ),
+            if (clickable) TapGestureRecognizer: liquidTapRecognizer(this, onTap: widget.onTap, onSecondaryTapUp: widget.onSecondaryTapUp),
             if (clickable && widget.onLongPress != null)
               LongPressGestureRecognizer: GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
                 () => LongPressGestureRecognizer(debugOwner: this),
@@ -309,7 +300,11 @@ class GlassButton extends StatelessWidget {
       enabled: enabled,
       builder: (context, press) {
         final content = label == null
-            ? SizedBox(width: s, height: s, child: Icon(icon, size: s * 0.46, color: fg))
+            ? SizedBox(
+                width: s,
+                height: s,
+                child: Icon(icon, size: s * 0.46, color: fg),
+              )
             : SizedBox(
                 height: s,
                 child: Padding(
@@ -353,13 +348,11 @@ class GlassButton extends StatelessWidget {
         ],
       );
     }
-    if (onMenu != null) button = MenuSource(child: MenuHoldGesture(onStart: open, child: button));
+    if (onMenu != null) {
+      button = MenuSource(child: MenuHoldGesture(onStart: open, child: button));
+    }
     if (tooltip != null) {
-      button = Tooltip(
-        message: tooltip!,
-        triggerMode: onMenu == null ? null : TooltipTriggerMode.manual,
-        child: button,
-      );
+      button = Tooltip(message: tooltip!, triggerMode: onMenu == null ? null : TooltipTriggerMode.manual, child: button);
     }
     return Semantics(button: true, label: tooltip ?? label, enabled: enabled, child: button);
   }
@@ -459,13 +452,7 @@ class _MenuHoldGestureState extends State<MenuHoldGesture> {
 
 /// A menu trigger for rows that already supply their own surface.
 class MenuIconButton extends StatelessWidget {
-  const MenuIconButton({
-    super.key,
-    required this.icon,
-    required this.label,
-    required this.onMenu,
-    this.compact = false,
-  });
+  const MenuIconButton({super.key, required this.icon, required this.label, required this.onMenu, this.compact = false});
   final IconData icon;
   final String label;
   final GlassMenuOpener onMenu;
@@ -822,6 +809,15 @@ class GlassButtonGroup extends StatefulWidget {
 }
 
 class _GlassButtonGroupState extends State<GlassButtonGroup> with SingleTickerProviderStateMixin, GooPressState {
+  /// One hover platter for the whole capsule, gliding from button to button.
+  late final GlidingHighlight _hover = GlidingHighlight(motion, epsilon: 0.001);
+
+  void _hoverOver(Offset local, double s) {
+    hoverAt(local);
+    final i = (local.dx / s).floor().clamp(0, widget.items.length - 1);
+    _hover.moveTo(i.toDouble(), i + 1.0, strength: widget.items[i].enabled ? 1 : 0);
+  }
+
   @override
   Widget build(BuildContext context) {
     // The items share one capsule, so the whole capsule becomes the menu.
@@ -839,6 +835,7 @@ class _GlassButtonGroupState extends State<GlassButtonGroup> with SingleTickerPr
             item: widget.items[i],
             size: widget.size ?? context.barButtonSize,
             swell: 0,
+            hover: false,
             onDown: (local, global) => pressDown(i, local + Offset(i * (widget.size ?? context.barButtonSize), 0), global),
             onMove: (global) {
               if (active == i) pressMove(global);
@@ -853,8 +850,11 @@ class _GlassButtonGroupState extends State<GlassButtonGroup> with SingleTickerPr
     final bounds = Rect.fromLTWH(0, 0, s * widget.items.length, s);
     pullLimit = s * .68;
     return MouseRegion(
-      onHover: (e) => hoverAt(e.localPosition),
-      onExit: (_) => hoverExit(),
+      onHover: (e) => _hoverOver(e.localPosition, s),
+      onExit: (_) {
+        hoverExit();
+        _hover.leave();
+      },
       child: AnimatedBuilder(
         animation: motion,
         child: opensMenus ? MenuSourceGlyph(child: row) : row,
@@ -875,7 +875,7 @@ class _GlassButtonGroupState extends State<GlassButtonGroup> with SingleTickerPr
                 glowAt: touch,
                 glow: glow.value,
                 grouped: true,
-                child: child,
+                child: Stack(clipBehavior: Clip.none, children: [?hoverPlatter(context, _hover, s), child!]),
               ),
             ),
           );
@@ -883,6 +883,31 @@ class _GlassButtonGroupState extends State<GlassButtonGroup> with SingleTickerPr
       ),
     );
   }
+}
+
+/// The hover platter a run of [itemSize] buttons shares, where [glide] puts
+/// it (in buttons); null while it is hidden.
+Widget? hoverPlatter(BuildContext context, GlidingHighlight glide, double itemSize, {double opacity = 1}) {
+  final a = glide.alpha.value.clamp(0.0, 1.0) * opacity;
+  if (a <= 0.004) return null;
+  final inset = 2 * (1 - a);
+  final left = glide.start.value * itemSize + inset;
+  final right = glide.end.value * itemSize - inset;
+  return Positioned(
+    key: const ValueKey('hover platter'),
+    left: left,
+    top: inset,
+    width: math.max(0.0, right - left),
+    height: itemSize - inset * 2,
+    child: IgnorePointer(
+      child: DecoratedBox(
+        decoration: ShapeDecoration(
+          color: context.scheme.onSurface.withValues(alpha: 0.08 * a),
+          shape: const StadiumBorder(),
+        ),
+      ),
+    ),
+  );
 }
 
 /// A run of separate round glass buttons drawn as one body: at rest they are
@@ -1006,6 +1031,7 @@ class GooItem extends StatefulWidget {
     this.shift = Offset.zero,
     this.opacity = 1,
     this.paintIcon = true,
+    this.hover = true,
   });
 
   final GlassGroupItem item;
@@ -1014,6 +1040,10 @@ class GooItem extends StatefulWidget {
   final Offset shift;
   final double opacity;
   final bool paintIcon;
+
+  /// Draws its own hover platter; off in a capsule that draws one gliding
+  /// platter for all its buttons.
+  final bool hover;
   final void Function(Offset local, Offset global) onDown;
   final ValueChanged<Offset> onMove;
   final VoidCallback onUp;
@@ -1051,8 +1081,12 @@ class _GooItemState extends State<GooItem> {
     final s = widget.size;
     final platter = item.selected
         ? scheme.primary.withValues(alpha: 0.16)
-        : scheme.onSurface.withValues(alpha: (_hover || _focusHighlight) && enabled ? 0.08 : 0.0);
-    Widget child = Container(
+        : scheme.onSurface.withValues(alpha: ((widget.hover && _hover) || _focusHighlight) && enabled ? 0.08 : 0.0);
+    // Hover, focus and selection fade in and out rather than switching.
+    final fade = Motion.reduced(context) ? Duration.zero : const Duration(milliseconds: 160);
+    Widget child = AnimatedContainer(
+      duration: fade,
+      curve: Curves.easeOutCubic,
       width: s,
       height: s,
       decoration: ShapeDecoration(
@@ -1066,14 +1100,17 @@ class _GooItemState extends State<GooItem> {
               offset: widget.shift,
               child: Transform.scale(
                 scale: 1 + 0.14 * widget.swell,
-                child: Icon(
-                  item.selected ? (item.activeIcon ?? item.icon) : item.icon,
-                  size: s * 0.46,
-                  color: !enabled
-                      ? scheme.onSurface.withValues(alpha: 0.32)
-                      : item.selected
-                      ? scheme.primary
-                      : scheme.onSurface,
+                child: TweenAnimationBuilder<double>(
+                  tween: Tween(end: item.selected ? 1.0 : 0.0),
+                  duration: fade,
+                  curve: Curves.easeOutCubic,
+                  builder: (context, on, _) => EmphasisIcon(
+                    item.icon,
+                    activeIcon: item.activeIcon ?? item.icon,
+                    emphasis: on,
+                    size: s * 0.46,
+                    color: !enabled ? scheme.onSurface.withValues(alpha: 0.32) : Color.lerp(scheme.onSurface, scheme.primary, on)!,
+                  ),
                 ),
               ),
             ),
@@ -1119,11 +1156,7 @@ class _GooItemState extends State<GooItem> {
       child = MenuHoldGesture(onStart: (drag) => item.onMenu!(context, drag), child: child);
     }
     if (item.tooltip != null) {
-      child = Tooltip(
-        message: item.tooltip!,
-        triggerMode: item.onMenu == null ? null : TooltipTriggerMode.manual,
-        child: child,
-      );
+      child = Tooltip(message: item.tooltip!, triggerMode: item.onMenu == null ? null : TooltipTriggerMode.manual, child: child);
     }
     return Semantics(
       button: true,
@@ -1195,6 +1228,9 @@ class _GlassSearchMorphState extends State<GlassSearchMorph> with SingleTickerPr
   static final _closeSpring = SpringSpec.duration(440, bounce: 0.08);
 
   late final SpringValue _t = motion.spring(widget.open ? 1 : 0, spec: _openSpring, epsilon: 0.0005);
+
+  /// Closed, one hover platter glides along the actions, as in a button group.
+  late final GlidingHighlight _hover = GlidingHighlight(motion, epsilon: 0.001);
 
   @override
   void didUpdateWidget(covariant GlassSearchMorph oldWidget) {
@@ -1278,8 +1314,7 @@ class _GlassSearchMorphState extends State<GlassSearchMorph> with SingleTickerPr
                         captureBounds: widget.open || e1 > 0.001 ? Rect.fromLTRB(w - openW, 0, w, s) : null,
                         variant: GlassVariant.clear,
                         tintOpacity:
-                            glass.tintOpacity *
-                            (GlassVariant.clear.tint + (GlassVariant.regular.tint - GlassVariant.clear.tint) * e1),
+                            glass.tintOpacity * (GlassVariant.clear.tint + (GlassVariant.regular.tint - GlassVariant.clear.tint) * e1),
                         lensStrength: 1 - 0.13 * e1,
                         shadow: GlassShadow.button,
                         brightness: 1 + 0.10 * p,
@@ -1300,25 +1335,39 @@ class _GlassSearchMorphState extends State<GlassSearchMorph> with SingleTickerPr
                       child: IgnorePointer(
                         ignoring: e1 > 0.05 || widget.open,
                         child: MouseRegion(
-                          onHover: (ev) => hoverAt(ev.localPosition + Offset(w - gw, 0)),
-                          onExit: (_) => hoverExit(),
-                          child: Row(
+                          onHover: (ev) {
+                            hoverAt(ev.localPosition + Offset(w - gw, 0));
+                            final i = (ev.localPosition.dx / s).floor().clamp(0, n - 1);
+                            _hover.moveTo(i.toDouble(), i + 1.0, strength: widget.items[i].enabled ? 1 : 0);
+                          },
+                          onExit: (_) {
+                            hoverExit();
+                            _hover.leave();
+                          },
+                          child: Stack(
+                            clipBehavior: Clip.none,
                             children: [
-                              for (var i = 0; i < n; i++)
-                                GooItem(
-                                  item: widget.items[i],
-                                  size: s,
-                                  swell: 0,
-                                  opacity: (1 - e1 * 3).clamp(0.0, 1.0),
-                                  paintIcon: i != 0,
-                                  onDown: (local, global) => pressDown(i, local + Offset(w - gw + i * s, 0), global),
-                                  onMove: (global) {
-                                    if (active == i) pressMove(global);
-                                  },
-                                  onUp: () {
-                                    if (active == i) pressUp();
-                                  },
-                                ),
+                              ?hoverPlatter(context, _hover, s, opacity: (1 - e1 * 3).clamp(0.0, 1.0)),
+                              Row(
+                                children: [
+                                  for (var i = 0; i < n; i++)
+                                    GooItem(
+                                      item: widget.items[i],
+                                      size: s,
+                                      swell: 0,
+                                      hover: false,
+                                      opacity: (1 - e1 * 3).clamp(0.0, 1.0),
+                                      paintIcon: i != 0,
+                                      onDown: (local, global) => pressDown(i, local + Offset(w - gw + i * s, 0), global),
+                                      onMove: (global) {
+                                        if (active == i) pressMove(global);
+                                      },
+                                      onUp: () {
+                                        if (active == i) pressUp();
+                                      },
+                                    ),
+                                ],
+                              ),
                             ],
                           ),
                         ),
@@ -1420,10 +1469,7 @@ class _PillButtonState extends State<PillButton> {
       mainAxisSize: widget.expand ? MainAxisSize.max : MainAxisSize.min,
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
-        if (widget.icon != null) ...[
-          Icon(widget.icon, size: h * 0.42, color: fg),
-          SizedBox(width: h * 0.16),
-        ],
+        if (widget.icon != null) ...[Icon(widget.icon, size: h * 0.42, color: fg), SizedBox(width: h * 0.16)],
         Flexible(
           child: Text(
             widget.label,
@@ -1447,22 +1493,24 @@ class _PillButtonState extends State<PillButton> {
           pressedScale: 1.05,
           builder: (context, press) {
             final p = press.clamp(0.0, 1.0);
-            final tint = Color.lerp(
-              _hover ? scheme.onSurface.withValues(alpha: 0.04) : Colors.transparent,
-              pressedOverlay,
-              p,
-            )!;
-            return Opacity(
-              opacity: !enabled ? 0.4 : (colors.isDark ? 1.0 : 1.0 - 0.16 * p),
-              child: Container(
-                height: h,
-                padding: EdgeInsets.symmetric(horizontal: widget.compact ? 14 : 20),
-                decoration: ShapeDecoration(
-                  color: Color.alphaBlend(tint, bg),
-                  shape: const StadiumBorder(),
-                ),
-                child: row,
-              ),
+            // The hover tint fades in and out instead of switching.
+            return TweenAnimationBuilder<double>(
+              tween: Tween(end: _hover && enabled ? 1.0 : 0.0),
+              duration: Motion.reduced(context) ? Duration.zero : const Duration(milliseconds: 140),
+              curve: Curves.easeOutCubic,
+              child: row,
+              builder: (context, hover, row) {
+                final tint = Color.lerp(scheme.onSurface.withValues(alpha: 0.04 * hover), pressedOverlay, p)!;
+                return Opacity(
+                  opacity: !enabled ? 0.4 : (colors.isDark ? 1.0 : 1.0 - 0.16 * p),
+                  child: Container(
+                    height: h,
+                    padding: EdgeInsets.symmetric(horizontal: widget.compact ? 14 : 20),
+                    decoration: ShapeDecoration(color: Color.alphaBlend(tint, bg), shape: const StadiumBorder()),
+                    child: row,
+                  ),
+                );
+              },
             );
           },
         ),
@@ -1675,10 +1723,7 @@ class _AppSwitchState extends State<AppSwitch> with SingleTickerProviderStateMix
                 ),
               },
             },
-            child: AnimatedBuilder(
-              animation: _m,
-              builder: (context, _) => _buildSwitch(context, w, h, inset, u, enabled),
-            ),
+            child: AnimatedBuilder(animation: _m, builder: (context, _) => _buildSwitch(context, w, h, inset, u, enabled)),
           ),
         ),
       ),
@@ -1712,7 +1757,9 @@ class _AppSwitchState extends State<AppSwitch> with SingleTickerProviderStateMix
           clipBehavior: Clip.none,
           children: [
             Positioned.fill(
-              child: DecoratedBox(decoration: ShapeDecoration(color: track, shape: const StadiumBorder())),
+              child: DecoratedBox(
+                decoration: ShapeDecoration(color: track, shape: const StadiumBorder()),
+              ),
             ),
             if (up < 0.999)
               Positioned.fromRect(
@@ -1755,6 +1802,82 @@ class _AppSwitchState extends State<AppSwitch> with SingleTickerProviderStateMix
           ],
         ),
       ),
+    );
+  }
+}
+
+/// A label whose weight follows a gliding selection. The interface font has
+/// only a regular and a bold face, so switching the weight halfway would pop:
+/// while [emphasis] is between 0 and 1 the two faces cross-fade instead.
+class EmphasisText extends StatelessWidget {
+  const EmphasisText(
+    this.text, {
+    super.key,
+    required this.style,
+    required this.emphasis,
+    this.regular = FontWeight.w500,
+    this.strong = FontWeight.w700,
+    this.textScaler,
+  });
+
+  final String text;
+  final TextStyle style;
+  final double emphasis;
+  final FontWeight regular, strong;
+  final TextScaler? textScaler;
+
+  @override
+  Widget build(BuildContext context) {
+    final e = emphasis.clamp(0.0, 1.0);
+    final color = style.color ?? DefaultTextStyle.of(context).style.color ?? const Color(0xFF000000);
+    Text face(FontWeight weight, double share) => Text(
+      text,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      textScaler: textScaler,
+      style: style.copyWith(
+        fontWeight: weight,
+        color: color.withValues(alpha: color.a * share),
+      ),
+    );
+    if (e <= 0) return face(regular, 1);
+    if (e >= 1) return face(strong, 1);
+    return Semantics(
+      label: text,
+      excludeSemantics: true,
+      child: Stack(alignment: Alignment.center, children: [face(regular, 1 - e), face(strong, e)]),
+    );
+  }
+}
+
+/// An icon whose outlined and filled forms cross-fade with [emphasis]
+/// rather than swapping halfway through a glide.
+class EmphasisIcon extends StatelessWidget {
+  const EmphasisIcon(this.icon, {super.key, required this.activeIcon, required this.emphasis, required this.size, required this.color});
+
+  final IconData icon, activeIcon;
+  final double emphasis, size;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    final e = emphasis.clamp(0.0, 1.0);
+    if (icon == activeIcon || e <= 0) return Icon(e >= .5 ? activeIcon : icon, size: size, color: color);
+    if (e >= 1) return Icon(activeIcon, size: size, color: color);
+    return Stack(
+      alignment: Alignment.center,
+      children: [
+        Icon(
+          icon,
+          size: size,
+          color: color.withValues(alpha: color.a * (1 - e)),
+        ),
+        Icon(
+          activeIcon,
+          size: size,
+          color: color.withValues(alpha: color.a * e),
+        ),
+      ],
     );
   }
 }
@@ -1804,11 +1927,14 @@ class _SegmentedControlState<T> extends State<SegmentedControl<T>> with SingleTi
   late final SpringValue _lift = _m.spring(0, spec: LiquidSprings.press);
   late final SpringValue _jelly = _m.spring(0, spec: LiquidSprings.jelly);
   late final SpringValue _glow = _m.spring(0, spec: LiquidSprings.glowIn);
+
+  /// The hover platter, in segments: it glides from segment to segment.
+  late final GlidingHighlight _hover = GlidingHighlight(_m, epsilon: 0.001);
   bool _dragging = false;
   int? _pointer;
   double _dragX = 0;
   Offset? _touch;
-  int? _hover;
+  int? _hoverIndex;
   int? _pressed;
   double _segW = 1;
   ScrollPosition? _scrollPosition;
@@ -1853,6 +1979,19 @@ class _SegmentedControlState<T> extends State<SegmentedControl<T>> with SingleTi
     if (!_dragging && (_x.target - _index).abs() > 0.001) {
       _x.animateTo(_index.toDouble(), LiquidSprings.travel);
       _m.kick();
+    }
+    if (_hoverIndex != null) _hoverOver(_hoverIndex);
+  }
+
+  /// Glides the hover platter to segment [i] (null: the pointer left). It
+  /// fades over the chosen segment, which the thumb marks, and while the
+  /// thumb is dragged.
+  void _hoverOver(int? i) {
+    _hoverIndex = i;
+    if (i == null) {
+      _hover.leave();
+    } else {
+      _hover.moveTo(i.toDouble(), i + 1.0, strength: i == _index || _dragging ? 0 : 1);
     }
   }
 
@@ -1913,6 +2052,7 @@ class _SegmentedControlState<T> extends State<SegmentedControl<T>> with SingleTi
     _pressed = null;
     _touch = e.localPosition;
     _dragX = (e.localPosition.dx - _pad - _segW / 2) / _segW;
+    if (_hoverIndex != null) _hoverOver(_hoverIndex);
     _lens(true);
     _follow();
   }
@@ -1935,12 +2075,14 @@ class _SegmentedControlState<T> extends State<SegmentedControl<T>> with SingleTi
     final v = (e.primaryVelocity ?? 0) / _segW;
     _select((_x.value + v * 0.1).round().clamp(0, _last), LiquidSprings.settle);
     _lens(false);
+    if (_hoverIndex != null) _hoverOver(_hoverIndex);
   }
 
   void _onDragCancel() {
     _dragging = false;
     _x.animateTo(_index.toDouble(), LiquidSprings.settle);
     _lens(false);
+    if (_hoverIndex != null) _hoverOver(_hoverIndex);
   }
 
   @override
@@ -1955,9 +2097,9 @@ class _SegmentedControlState<T> extends State<SegmentedControl<T>> with SingleTi
         return MouseRegion(
           onHover: (e) {
             final i = _indexAt(e.localPosition.dx);
-            if (i != _hover) setState(() => _hover = i);
+            if (i != _hoverIndex) _hoverOver(i);
           },
-          onExit: (_) => setState(() => _hover = null),
+          onExit: (_) => _hoverOver(null),
           child: Listener(
             onPointerDown: _onPointerDown,
             onPointerUp: _onPointerUpOrCancel,
@@ -1982,10 +2124,7 @@ class _SegmentedControlState<T> extends State<SegmentedControl<T>> with SingleTi
                     ..onCancel = _onDragCancel,
                 ),
               },
-              child: AnimatedBuilder(
-                animation: _m,
-                builder: (context, _) => _buildTrack(context, maxW, h),
-              ),
+              child: AnimatedBuilder(animation: _m, builder: (context, _) => _buildTrack(context, maxW, h)),
             ),
           ),
         );
@@ -2023,15 +2162,16 @@ class _SegmentedControlState<T> extends State<SegmentedControl<T>> with SingleTi
               ),
             ),
           ),
-          if (_hover != null && _hover != _index && !_dragging)
+          if (_hover.alpha.value > 0.004)
             Positioned(
-              left: _pad + _hover! * segW,
+              key: const ValueKey('hover platter'),
+              left: _pad + _hover.start.value * segW,
               top: _pad,
-              width: segW,
+              width: math.max(0.0, (_hover.end.value - _hover.start.value) * segW),
               height: baseH,
               child: DecoratedBox(
                 decoration: ShapeDecoration(
-                  color: scheme.onSurface.withValues(alpha: 0.05),
+                  color: scheme.onSurface.withValues(alpha: 0.05 * _hover.alpha.value.clamp(0.0, 1.0)),
                   shape: RoundedSuperellipseBorder(borderRadius: Corners.all(widget.stacked ? 15 : baseH / 2)),
                 ),
               ),
@@ -2079,6 +2219,7 @@ class _SegmentedControlState<T> extends State<SegmentedControl<T>> with SingleTi
                   height: h,
                   child: _SegmentCell<T>(
                     segment: widget.segments[i],
+                    selected: widget.segments[i].value == widget.selected,
                     emphasis: (1 - (x - i).abs()).clamp(0.0, 1.0),
                     lift: up,
                     pressed: _pressed == i && i != _index,
@@ -2098,6 +2239,7 @@ class _SegmentedControlState<T> extends State<SegmentedControl<T>> with SingleTi
 class _SegmentCell<T> extends StatelessWidget {
   const _SegmentCell({
     required this.segment,
+    required this.selected,
     required this.emphasis,
     required this.lift,
     required this.pressed,
@@ -2107,6 +2249,7 @@ class _SegmentCell<T> extends StatelessWidget {
   });
 
   final Segment<T> segment;
+  final bool selected;
 
   /// How much of the thumb sits on this segment.
   final double emphasis;
@@ -2123,11 +2266,9 @@ class _SegmentCell<T> extends StatelessWidget {
     final scheme = context.scheme;
     // Under a solid thumb the label inverts; under the clear lens it does not.
     final color = Color.lerp(scheme.onSurface, scheme.onPrimary, emphasis * (1 - lift))!;
-    final style = context.text.labelLarge?.copyWith(
-      color: color,
-      fontSize: stacked ? 12.5 : null,
-      fontWeight: emphasis > 0.5 ? FontWeight.w700 : FontWeight.w500,
-    );
+    final style = (context.text.labelLarge ?? const TextStyle()).copyWith(color: color, fontSize: stacked ? 12.5 : null);
+    // Bold under the thumb, regular beside it, cross-fading as it passes.
+    final label = EmphasisText(segment.label, style: style, emphasis: emphasis);
     Widget child;
     if (stacked) {
       child = Column(
@@ -2135,7 +2276,7 @@ class _SegmentCell<T> extends StatelessWidget {
         children: [
           if (segment.icon != null) Icon(segment.icon, size: 20, color: color),
           const SizedBox(height: 3),
-          Text(segment.label, style: style, maxLines: 1, overflow: TextOverflow.ellipsis),
+          label,
         ],
       );
     } else if (iconsOnly && segment.icon != null) {
@@ -2145,17 +2286,27 @@ class _SegmentCell<T> extends StatelessWidget {
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           if (segment.icon != null) ...[Icon(segment.icon, size: 17, color: color), const SizedBox(width: 6)],
-          Flexible(child: Text(segment.label, style: style, maxLines: 1, overflow: TextOverflow.ellipsis)),
+          Flexible(child: label),
         ],
       );
     }
     // The lens magnifies what it passes over.
     child = Transform.scale(scale: 1 + 0.10 * lift * emphasis, child: child);
     if (pressed) child = Opacity(opacity: 0.55, child: child);
-    Widget cell = MouseRegion(cursor: SystemMouseCursors.click, child: Center(child: child));
+    Widget cell = MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: Center(child: child),
+    );
     final tip = segment.tooltip ?? (iconsOnly ? segment.label : null);
     if (tip != null) cell = Tooltip(message: tip, child: cell);
-    return Semantics(button: true, selected: emphasis > 0.5, label: segment.label, onTap: onTap, child: cell);
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: segment.label,
+      excludeSemantics: true,
+      onTap: onTap,
+      child: cell,
+    );
   }
 }
 
@@ -2185,11 +2336,18 @@ class StatusChip extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           if (dot) ...[
-            Container(width: 6, height: 6, decoration: BoxDecoration(color: fg, shape: BoxShape.circle)),
+            Container(
+              width: 6,
+              height: 6,
+              decoration: BoxDecoration(color: fg, shape: BoxShape.circle),
+            ),
             const SizedBox(width: 5),
           ],
           if (icon != null) ...[Icon(icon, size: 13, color: fg), const SizedBox(width: 4)],
-          Text(label, style: TextStyle(color: fg, fontSize: 11.5, fontWeight: FontWeight.w600, height: 1.2)),
+          Text(
+            label,
+            style: TextStyle(color: fg, fontSize: 11.5, fontWeight: FontWeight.w600, height: 1.2),
+          ),
         ],
       ),
     );

@@ -166,8 +166,9 @@ class GlassTheme extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final nested = context.findAncestorWidgetOfExactType<GlassCaptureHost>() != null;
-    return _GlassThemeScope(data: data, child: nested || !data.enabled ? child : GlassCaptureHost(child: child));
+    // Always the same structure: turning glass off or on must not rebuild the
+    // app below (readers, scroll positions, a control mid-glide).
+    return _GlassThemeScope(data: data, child: GlassCaptureHost(enabled: data.enabled, child: child));
   }
 }
 

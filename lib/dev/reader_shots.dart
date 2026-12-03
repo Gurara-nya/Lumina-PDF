@@ -130,6 +130,21 @@ Future<void> main() async {
   try {
     await _delay(1800);
     final root = boundary.currentContext! as Element;
+
+    // Switching tabs, slowed down five times: the page left slides off on
+    // top of the next, which waits in place underneath.
+    timeDilation = 5;
+    app.showPage(ShellPage.settings);
+    var strip = 0;
+    for (final wait in [0, 90, 120, 160, 260]) {
+      await _delay(wait);
+      await snapshot('00-switch-${++strip}');
+    }
+    timeDilation = 1;
+    await _delay(700);
+    app.showPage(ShellPage.library);
+    await _delay(1200);
+
     await app.openDocument(app.recentDocuments.first.path);
     PdfViewerController? viewer;
     for (var i = 0; i < 120 && viewer == null; i++) {

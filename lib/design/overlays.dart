@@ -816,11 +816,10 @@ class _MenuBody<T> extends StatefulWidget {
 }
 
 class _MenuBodyState<T> extends State<_MenuBody<T>> with SingleTickerProviderStateMixin {
-  static const _lead = SpringSpec(900, .86), _trail = SpringSpec(380, .8);
   late final LiquidMotion _motion = LiquidMotion(vsync: this);
-  late final _top = _motion.spring(0, spec: _lead, epsilon: .05);
-  late final _bottom = _motion.spring(0, spec: _lead, epsilon: .05);
-  late final _alpha = _motion.spring(0, spec: LiquidSprings.hover, epsilon: .002);
+
+  /// The row highlight: its top and bottom edges (pixels) and strength.
+  late final _glide = GlidingHighlight(_motion);
 
   /// 0 for a hover platter, 1 while a finger holds the row: the platter
   /// lifts into a glass lens, as in the selection toolbar and tab bars.
@@ -833,7 +832,9 @@ class _MenuBodyState<T> extends State<_MenuBody<T>> with SingleTickerProviderSta
   final _rows = <MenuEntry<T>, GlobalKey>{};
   final _branchClips = <MenuBranch<T>, GlobalKey>{};
   MenuEntry<T>? _active;
-  Timer? _dwell, _edgeScroll;
+
+  /// Running while the pointer crosses a gap between rows.
+  Timer? _dwell, _edgeScroll, _gap;
   Offset? _branchPoint, _lastPoint;
   int? _pointer;
   double _scrollStart = 0;
@@ -842,6 +843,7 @@ class _MenuBodyState<T> extends State<_MenuBody<T>> with SingleTickerProviderSta
   void dispose() {
     _dwell?.cancel();
     _edgeScroll?.cancel();
+    _gap?.cancel();
     _motion.dispose();
     _scroll.dispose();
     super.dispose();
@@ -871,25 +873,22 @@ class _MenuBodyState<T> extends State<_MenuBody<T>> with SingleTickerProviderSta
   }
 
   void _light(MenuEntry<T>? e, {double strength = 1}) {
-    if (e == _active && _alpha.target == (e == null ? 0 : strength)) return;
-    _dwell?.cancel();
+    _gap?.cancel();
+    _gap = null;
+    if (e == _active && _glide.alpha.target == (e == null ? 0 : strength)) return;
     final rect = e == null ? null : _rowRect(e);
     final stack = _stack.currentContext?.findRenderObject() as RenderBox?;
-    if (rect != null && stack != null) {
-      final top = stack.globalToLocal(rect.topLeft).dy;
-      final bottom = top + rect.height;
-      if (_active == null || _alpha.value < .02) {
-        _top.jumpTo(top);
-        _bottom.jumpTo(bottom);
-      } else {
-        final down = top > _top.target;
-        _top.animateTo(top, down ? _trail : _lead);
-        _bottom.animateTo(bottom, down ? _lead : _trail);
-      }
+    if (e == null) {
+      _glide.leave();
+    } else if (rect != null && stack != null) {
       if (_active != e && (widget.held || _pointer != null)) lightHaptic();
+      // From whichever row it shows on, even across a divider or a title.
+      final top = stack.globalToLocal(rect.topLeft).dy;
+      _glide.moveTo(top, top + rect.height, strength: strength);
+    } else {
+      _glide.alpha.animateTo(strength, LiquidSprings.hover);
     }
     _active = e;
-    _alpha.animateTo(e == null ? 0 : strength, LiquidSprings.hover);
     _lift.animateTo(e != null && (widget.held || _pointer != null) ? 1 : 0, LiquidSprings.lift);
     _motion
       ..reduceMotion = Motion.reduced(context)
@@ -914,12 +913,23 @@ class _MenuBodyState<T> extends State<_MenuBody<T>> with SingleTickerProviderSta
     if (_branchPoint != null && (p - _branchPoint!).distance < 7) return;
     _branchPoint = null;
     final hit = _hit(p);
-    final changed = hit != _active;
-    _light(hit, strength: hover ? .65 : 1);
-    if (changed && hit is MenuBranch<T> && hit != widget.branch) {
-      _dwell = Timer(const Duration(milliseconds: 190), () {
-        if (mounted && _active == hit) _expand(hit, _lastPoint);
+    if (hit != _active || hit == null) _dwell?.cancel();
+    if (hit == null && _active != null && widget.visibleRect()?.contains(p) == true) {
+      // Over a divider, a section title or a disabled row: the highlight
+      // waits on the last row a moment, so crossing the gap carries it on
+      // to the next row instead of fading out and popping up again.
+      _gap ??= Timer(const Duration(milliseconds: 160), () {
+        _gap = null;
+        if (mounted) _light(null);
       });
+    } else {
+      _light(hit, strength: hover ? .65 : 1);
+      if (hit is MenuBranch<T> && hit != widget.branch && _dwell?.isActive != true) {
+        _dwell = Timer(const Duration(milliseconds: 190), () {
+          final point = _lastPoint;
+          if (mounted && point != null && _active == hit && _hit(point) == hit) _expand(hit, point);
+        });
+      }
     }
     if (widget.held && !hover) _edge(p);
   }
@@ -1035,9 +1045,17 @@ class _MenuBodyState<T> extends State<_MenuBody<T>> with SingleTickerProviderSta
         child: MouseRegion(
           onHover: (e) { if (!widget.held && _pointer == null) track(e.position, hover: true); },
           onExit: (_) {
+            // Off the menu's edge: as over a gap between rows, the highlight
+            // waits a moment, so grazing the edge does not make it flicker.
             if (_pointer == null && !widget.held) {
-              _light(null);
-              widget.onFinger(null);
+              _dwell?.cancel();
+              _lastPoint = null;
+              _gap ??= Timer(const Duration(milliseconds: 160), () {
+                _gap = null;
+                if (!mounted) return;
+                _light(null);
+                widget.onFinger(null);
+              });
             }
           },
           child: Listener(
@@ -1079,7 +1097,7 @@ class _MenuBodyState<T> extends State<_MenuBody<T>> with SingleTickerProviderSta
                   AnimatedBuilder(
                     animation: _motion,
                     builder: (context, _) {
-                      final a = _alpha.value.clamp(0.0, 1.0);
+                      final a = _glide.alpha.value.clamp(0.0, 1.0);
                       if (a <= .002) return const SizedBox.shrink();
                       final up = _lift.value.clamp(0.0, 1.2);
                       final lifted = up.clamp(0.0, 1.0);
@@ -1088,8 +1106,8 @@ class _MenuBodyState<T> extends State<_MenuBody<T>> with SingleTickerProviderSta
                       return Positioned(
                         left: 6 - gx,
                         right: 6 - gx,
-                        top: _top.value - gy,
-                        height: math.max(0.0, _bottom.value - _top.value) + 2 * gy,
+                        top: _glide.start.value - gy,
+                        height: math.max(0.0, _glide.end.value - _glide.start.value) + 2 * gy,
                         child: Stack(
                           fit: StackFit.expand,
                           children: [

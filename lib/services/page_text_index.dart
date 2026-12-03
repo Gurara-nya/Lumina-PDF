@@ -211,24 +211,39 @@ class PageTextIndex {
 
 /// Lazily loads [PageTextIndex]es for a document.
 class DocumentTextCache {
-  DocumentTextCache(this.document);
+  DocumentTextCache(this.document, {this.maxPages = 24}) : assert(maxPages > 0);
 
   final PdfDocument document;
-  final Map<int, Future<PageTextIndex?>> _pages = {};
+  final int maxPages;
+  final Map<int, Future<PageTextIndex?>> _pending = {};
+  final Map<int, PageTextIndex> _ready = {};
 
   Future<PageTextIndex?> page(int pageNumber) {
     if (pageNumber < 1 || pageNumber > document.pages.length) return Future.value(null);
-    return _pages.putIfAbsent(pageNumber, () => PageTextIndex.load(document.pages[pageNumber - 1]));
+    final hit = ready(pageNumber);
+    if (hit != null) return Future.value(hit);
+    return _pending.putIfAbsent(pageNumber, () => _load(pageNumber));
   }
 
   /// Synchronous access when the page has already been loaded.
-  final Map<int, PageTextIndex?> _ready = {};
-
-  PageTextIndex? ready(int pageNumber) => _ready[pageNumber];
-
-  Future<PageTextIndex?> warm(int pageNumber) async {
-    final idx = await page(pageNumber);
-    _ready[pageNumber] = idx;
-    return idx;
+  PageTextIndex? ready(int pageNumber) {
+    final hit = _ready.remove(pageNumber);
+    if (hit != null) _ready[pageNumber] = hit;
+    return hit;
   }
+
+  Future<PageTextIndex?> _load(int pageNumber) async {
+    try {
+      final index = await PageTextIndex.load(document.pages[pageNumber - 1]);
+      if (index != null) {
+        _ready[pageNumber] = index;
+        if (_ready.length > maxPages) _ready.remove(_ready.keys.first);
+      }
+      return index;
+    } finally {
+      _pending.remove(pageNumber);
+    }
+  }
+
+  Future<PageTextIndex?> warm(int pageNumber) => page(pageNumber);
 }

@@ -63,7 +63,11 @@ class _ParallaxPush extends StatelessWidget {
                   decoration: BoxDecoration(
                     boxShadow: [
                       if (primary.value < 1)
-                        BoxShadow(color: Colors.black.withValues(alpha: 0.12 * primary.value), blurRadius: 24, offset: const Offset(-6, 0)),
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.12 * primary.value),
+                          blurRadius: 24,
+                          offset: const Offset(-6, 0),
+                        ),
                     ],
                   ),
                   child: child,
@@ -140,11 +144,8 @@ class _DirectionalSwitcherState extends State<DirectionalSwitcher> {
       reverseDuration: reduce ? Duration.zero : const Duration(milliseconds: 260),
       switchInCurve: _in,
       switchOutCurve: Curves.easeInCubic,
-      layoutBuilder: (current, previous) => Stack(
-        alignment: Alignment.topCenter,
-        fit: StackFit.passthrough,
-        children: [...previous, ?current],
-      ),
+      layoutBuilder: (current, previous) =>
+          Stack(alignment: Alignment.topCenter, fit: StackFit.passthrough, children: [...previous, ?current]),
       transitionBuilder: (child, animation) =>
           _SlideFade(animation: animation, dir: dir, distance: widget.distance, incoming: child.key == current, child: child),
       child: widget.child,
@@ -153,13 +154,7 @@ class _DirectionalSwitcherState extends State<DirectionalSwitcher> {
 }
 
 class _SlideFade extends StatefulWidget {
-  const _SlideFade({
-    required this.animation,
-    required this.dir,
-    required this.distance,
-    required this.incoming,
-    required this.child,
-  });
+  const _SlideFade({required this.animation, required this.dir, required this.distance, required this.incoming, required this.child});
   final Animation<double> animation;
   final double dir, distance;
   final bool incoming;
@@ -227,6 +222,196 @@ class _SlideFadeState extends State<_SlideFade> {
   }
 }
 
+/// Pages switched from a tab bar. Each is built on its first visit and kept
+/// (offstage) after, so coming back neither rebuilds it nor reloads what it
+/// shows, and it keeps its scroll position.
+///
+/// On a switch the page being left is frozen into a snapshot and drawn on
+/// top, where it slides a little away from the new page and fades out,
+/// uncovering the new page, which stays in place underneath. No live glass
+/// moves: a page of glass cards that slid or scaled would have every pane
+/// re-sampled and re-blurred on every frame of the switch. Switching back
+/// to a page still on its way out brings it straight back.
+class PageDeck extends StatefulWidget {
+  const PageDeck({super.key, required this.index, required this.builder, this.distance = 96});
+
+  /// The page shown; changing it starts the switch.
+  final int index;
+  final IndexedWidgetBuilder builder;
+
+  /// How far (at most) a page travels as it leaves.
+  final double distance;
+
+  static const leaveDuration = Duration(milliseconds: 300);
+
+  @override
+  State<PageDeck> createState() => _PageDeckState();
+}
+
+class _DeckPage {
+  _DeckPage(TickerProvider vsync) : leave = AnimationController(vsync: vsync, duration: PageDeck.leaveDuration);
+
+  /// 0 in place, 1 gone.
+  final AnimationController leave;
+  final snapshot = SnapshotController();
+
+  /// The way it travels as it leaves.
+  double dir = -1;
+
+  void dispose() {
+    leave.dispose();
+    snapshot.dispose();
+  }
+}
+
+class _PageDeckState extends State<PageDeck> with TickerProviderStateMixin {
+  final _pages = <int, _DeckPage>{};
+
+  /// Paint order, bottom first: the page switched to sits under those leaving.
+  final _order = <int>[];
+  late int _current = widget.index;
+  late Listenable _motion;
+
+  @override
+  void initState() {
+    super.initState();
+    _add(_current);
+    _order.add(_current);
+    _motion = _listen();
+  }
+
+  _DeckPage _add(int i) => _pages.putIfAbsent(i, () {
+    final page = _DeckPage(this);
+    page.leave.addStatusListener((status) => _onLeaveStatus(i, status));
+    return page;
+  });
+
+  Listenable _listen() => Listenable.merge([for (final p in _pages.values) p.leave]);
+
+  void _onLeaveStatus(int i, AnimationStatus status) {
+    if (!mounted) return;
+    final page = _pages[i]!;
+    if (status == AnimationStatus.completed || status == AnimationStatus.dismissed) {
+      // Gone, or back in place: live again (or offstage).
+      page.snapshot.allowSnapshotting = false;
+      setState(() {
+        if (status == AnimationStatus.completed && i != _current) _order.remove(i);
+      });
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant PageDeck oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final next = widget.index;
+    if (next == _current) return;
+    final previous = _current;
+    final dir = (next - previous).sign.toDouble();
+    _current = next;
+    final reduce = Motion.reduced(context);
+
+    // The page left is frozen and moves off on top.
+    final left = _pages[previous]!;
+    left.dir = -dir;
+    if (reduce) {
+      left.leave.value = 1;
+    } else {
+      left.snapshot.allowSnapshotting = true;
+      left.leave.forward();
+      _order
+        ..remove(previous)
+        ..add(previous);
+    }
+
+    // The page switched to: back from its way out, or uncovered underneath.
+    final known = _pages.containsKey(next);
+    final page = _add(next);
+    if (known && page.leave.value > 0 && _order.contains(next)) {
+      if (reduce) {
+        page.leave.value = 0;
+      } else {
+        page.leave.reverse();
+      }
+    } else {
+      page.leave.value = 0;
+      page.snapshot.allowSnapshotting = false;
+      _order
+        ..remove(next)
+        ..insert(0, next);
+    }
+    if (!known) _motion = _listen();
+  }
+
+  @override
+  void dispose() {
+    for (final page in _pages.values) {
+      page.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width;
+    final travel = math.min(width * .05, widget.distance * .6);
+    // Built here, not per frame: the motion below rebuilds only the frames.
+    final children = {for (final i in _pages.keys) i: widget.builder(context, i)};
+    return AnimatedBuilder(
+      animation: _motion,
+      builder: (context, _) {
+        // Hidden pages first (they paint nothing), then the visible ones
+        // bottom to top. Keyed, so reordering keeps every page's state.
+        final hidden = [
+          for (final i in _pages.keys)
+            if (!_order.contains(i)) i,
+        ]..sort();
+        return Stack(
+          fit: StackFit.passthrough,
+          children: [
+            for (final i in [...hidden, ..._order]) _slot(i, children[i]!, travel),
+          ],
+        );
+      },
+    );
+  }
+
+  /// One page, always under the same wrappers so its state survives being
+  /// shown, frozen and hidden.
+  Widget _slot(int i, Widget child, double travel) {
+    final page = _pages[i]!;
+    final current = i == _current;
+    final l = page.leave.value;
+    final visible = current || (_order.contains(i) && l < 1);
+    final move = Curves.easeInOutCubic.transform(l);
+    final fade = Curves.easeOut.transform(l);
+    return Positioned.fill(
+      key: ValueKey('page $i'),
+      child: Offstage(
+        offstage: !visible,
+        child: TickerMode(
+          enabled: current && l == 0,
+          child: ExcludeFocus(
+            excluding: !current,
+            child: IgnorePointer(
+              ignoring: !current,
+              child: ExcludeSemantics(
+                excluding: !current,
+                child: Opacity(
+                  opacity: (1 - fade).clamp(0.0, 1.0),
+                  child: Transform.translate(
+                    offset: Offset(page.dir * travel * move, 0),
+                    child: SnapshotWidget(controller: page.snapshot, mode: SnapshotMode.permissive, autoresize: true, child: child),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Material "fade through" between siblings (used when switching shell
 /// destinations): the old view fades out quickly, the new one fades in and
 /// settles from a slight zoom.
@@ -243,18 +428,12 @@ class FadeThroughSwitcher extends StatelessWidget {
       reverseDuration: const Duration(milliseconds: 160),
       switchInCurve: Motion.decelerate,
       switchOutCurve: Curves.easeInCubic,
-      layoutBuilder: (current, previous) => Stack(
-        alignment: Alignment.topCenter,
-        fit: StackFit.passthrough,
-        children: [...previous, ?current],
-      ),
+      layoutBuilder: (current, previous) =>
+          Stack(alignment: Alignment.topCenter, fit: StackFit.passthrough, children: [...previous, ?current]),
       transitionBuilder: (child, animation) {
         return FadeTransition(
           opacity: CurvedAnimation(parent: animation, curve: const Interval(0.3, 1)),
-          child: ScaleTransition(
-            scale: Tween(begin: 0.965, end: 1.0).animate(animation),
-            child: child,
-          ),
+          child: ScaleTransition(scale: Tween(begin: 0.965, end: 1.0).animate(animation), child: child),
         );
       },
       child: child,

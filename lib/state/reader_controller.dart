@@ -49,6 +49,7 @@ class ReaderController extends ChangeNotifier {
     required this.storage,
     required this.files,
     required this.canWrite,
+    this.sourceSignature,
     required this._author,
     ReadingColorMode initialColorMode = ReadingColorMode.original,
     PdfViewLayoutMode initialLayout = PdfViewLayoutMode.continuous,
@@ -61,6 +62,7 @@ class ReaderController extends ChangeNotifier {
   final StorageService storage;
   final DocumentFileService files;
   bool canWrite;
+  String? sourceSignature;
   final void Function({int? lastPage, int? pageCount, int? annotationCount})? onStatsChanged;
 
   final _uuid = const Uuid();
@@ -80,7 +82,24 @@ class ReaderController extends ChangeNotifier {
   bool _searchActive = false;
 
   // Data
-  List<PdfAnnotation> _annotations = [];
+  List<PdfAnnotation> _annotations = const [];
+  Map<int, List<PdfAnnotation>> _byPage = {};
+  int _mutationVersion = 0;
+  int _txVersion = 0;
+  int get mutationVersion => _mutationVersion;
+
+  void _replaceAnnotations(List<PdfAnnotation> next, {bool edit = true}) {
+    _annotations = List.unmodifiable(next);
+    final groups = <int, List<PdfAnnotation>>{};
+    for (final annotation in next) {
+      (groups[annotation.pageNumber] ??= []).add(annotation);
+    }
+    _byPage = {for (final entry in groups.entries) entry.key: List.unmodifiable(entry.value)};
+    if (edit) {
+      _mutationVersion++;
+      _pdfDirty = true;
+    }
+  }
   List<ForeignAnnotation> _foreign = [];
   List<DocumentBookmark> _bookmarks = [];
   final List<List<PdfAnnotation>> _undo = [];
@@ -147,7 +166,7 @@ class ReaderController extends ChangeNotifier {
   bool get searchActive => _searchActive;
   bool get isLoaded => _loaded;
 
-  List<PdfAnnotation> get annotations => List.unmodifiable(_annotations);
+  List<PdfAnnotation> get annotations => _annotations;
   int get annotationCount => _annotations.length;
   List<ForeignAnnotation> get foreignAnnotations => List.unmodifiable(_foreign);
   List<DocumentBookmark> get bookmarks => List.unmodifiable(_bookmarks);
@@ -176,8 +195,8 @@ class ReaderController extends ChangeNotifier {
     return null;
   }
 
-  List<PdfAnnotation> annotationsForPage(int page) => _annotations.where((a) => a.pageNumber == page).toList();
-  int annotationCountForPage(int page) => _annotations.where((a) => a.pageNumber == page).length;
+  List<PdfAnnotation> annotationsForPage(int page) => _byPage[page] ?? const [];
+  int annotationCountForPage(int page) => _byPage[page]?.length ?? 0;
   bool isPageBookmarked(int page) => _bookmarks.any((b) => b.pageNumber == page);
 
   bool get pdfDirty => _pdfDirty;
@@ -217,7 +236,8 @@ class ReaderController extends ChangeNotifier {
       }
     }
     if (_disposed) return;
-    _annotations = anns;
+    sourceSignature = embedded.sourceSignature ?? sourceSignature;
+    _replaceAnnotations(anns, edit: false);
     _foreign = List.of(embedded.foreign);
     _embeddedHash = embedded.hash;
     _pdfDirty = dirty;
@@ -385,19 +405,24 @@ class ReaderController extends ChangeNotifier {
   // ------------------------------------------------------------ mutations
 
   void _snapshot() {
-    _undo.add(List<PdfAnnotation>.of(_annotations));
+    if (_txSnapshot != null) return;
+    _undo.add(_annotations);
     if (_undo.length > _maxHistory) _undo.removeAt(0);
     _redo.clear();
   }
 
   /// Starts a gesture that may update an annotation many times (drag,
   /// recolour preview); the whole gesture becomes one undo step.
-  void beginTransaction() => _txSnapshot ??= List<PdfAnnotation>.of(_annotations);
+  void beginTransaction() {
+    if (_txSnapshot != null) return;
+    _txVersion = _mutationVersion;
+    _txSnapshot = _annotations;
+  }
 
   void commitTransaction() {
     final snap = _txSnapshot;
     _txSnapshot = null;
-    if (snap == null || identical(snap, _annotations)) return;
+    if (snap == null || _txVersion == _mutationVersion) return;
     _undo.add(snap);
     if (_undo.length > _maxHistory) _undo.removeAt(0);
     _redo.clear();
@@ -411,7 +436,7 @@ class ReaderController extends ChangeNotifier {
   void addAnnotations(List<PdfAnnotation> annotations, {bool selectFirst = false}) {
     if (annotations.isEmpty) return;
     _snapshot();
-    _annotations = [..._annotations, ...annotations];
+    _replaceAnnotations([..._annotations, ...annotations]);
     if (selectFirst) _selectedId = annotations.first.id;
     _changed();
   }
@@ -422,7 +447,7 @@ class ReaderController extends ChangeNotifier {
     if (recordUndo && _txSnapshot == null) _snapshot();
     final next = List<PdfAnnotation>.of(_annotations);
     next[idx] = updated.copyWithCommon(modifiedAt: DateTime.now());
-    _annotations = next;
+    _replaceAnnotations(next);
     if (_txSnapshot != null && !recordUndo) {
       notifyListeners();
       return;
@@ -436,7 +461,7 @@ class ReaderController extends ChangeNotifier {
     final removed = _annotations[idx];
     final inTx = _txSnapshot != null;
     if (!inTx) _snapshot();
-    _annotations = [..._annotations]..removeAt(idx);
+    _replaceAnnotations([..._annotations]..removeAt(idx));
     if (_selectedId == id) _selectedId = null;
     if (inTx) {
       notifyListeners();
@@ -450,7 +475,7 @@ class ReaderController extends ChangeNotifier {
     final count = annotationCountForPage(page);
     if (count == 0) return 0;
     _snapshot();
-    _annotations = _annotations.where((a) => a.pageNumber != page).toList();
+    _replaceAnnotations(_annotations.where((a) => a.pageNumber != page).toList());
     _selectedId = null;
     _changed();
     return count;
@@ -458,16 +483,16 @@ class ReaderController extends ChangeNotifier {
 
   void undo() {
     if (_undo.isEmpty) return;
-    _redo.add(List<PdfAnnotation>.of(_annotations));
-    _annotations = _undo.removeLast();
+    _redo.add(_annotations);
+    _replaceAnnotations(_undo.removeLast());
     _selectedId = null;
     _changed();
   }
 
   void redo() {
     if (_redo.isEmpty) return;
-    _undo.add(List<PdfAnnotation>.of(_annotations));
-    _annotations = _redo.removeLast();
+    _undo.add(_annotations);
+    _replaceAnnotations(_redo.removeLast());
     _selectedId = null;
     _changed();
   }
@@ -523,9 +548,9 @@ class ReaderController extends ChangeNotifier {
 
   // ------------------------------------------------------------- persistence
 
-  DocumentAnnotationBundle _bundle() => DocumentAnnotationBundle(
+  DocumentAnnotationBundle currentBundleSnapshot() => DocumentAnnotationBundle(
     annotations: _annotations,
-    bookmarks: _bookmarks,
+    bookmarks: List.unmodifiable(_bookmarks),
     lastPage: _currentPage,
     updatedAt: DateTime.now(),
     embeddedHash: _embeddedHash,
@@ -544,19 +569,22 @@ class ReaderController extends ChangeNotifier {
     _sidecarDebounce?.cancel();
     if (!_loaded) return;
     try {
-      await storage.saveBundle(filePath, _bundle());
+      await storage.saveBundle(filePath, currentBundleSnapshot());
     } catch (_) {}
   }
 
   /// Writes the annotations into the PDF file itself.
   Future<bool> saveToPdf({Map<String, String> quotes = const {}, bool force = false}) {
-    final inflight = _saveInFlight;
-    if (inflight != null) {
-      return inflight.then((_) => saveToPdf(quotes: quotes, force: force));
-    }
-    final future = _doSave(quotes, force);
+    return _enqueuePdf(() => _doSave(quotes, force));
+  }
+
+  Future<bool> _enqueuePdf(Future<bool> Function() action) {
+    final previous = _saveInFlight ?? Future<bool>.value(true);
+    final future = previous.then((_) => action(), onError: (Object _, StackTrace _) => action());
     _saveInFlight = future;
-    return future.whenComplete(() => _saveInFlight = null);
+    return future.whenComplete(() {
+      if (identical(_saveInFlight, future)) _saveInFlight = null;
+    });
   }
 
   Future<bool> _doSave(Map<String, String> quotes, bool force) async {
@@ -567,29 +595,42 @@ class ReaderController extends ChangeNotifier {
     _lastError = null;
     if (!_disposed) notifyListeners();
     try {
-      final outcome = await files.saveInto(filePath, _annotations, author: _author, quotes: quotes);
-      _embeddedHash = outcome.hash;
-      _pdfDirty = false;
-      _detached = false;
-      _lastSavedAt = DateTime.now();
+      do {
+        final startVersion = _mutationVersion;
+        final snapshot = List<PdfAnnotation>.of(_annotations);
+        final outcome = await files.saveInto(
+          filePath, snapshot,
+          author: _author,
+          quotes: quotes,
+          expectedSourceSignature: sourceSignature,
+        );
+        sourceSignature = outcome.sourceSignature;
+        _embeddedHash = outcome.hash;
+        _pdfDirty = _mutationVersion != startVersion;
+        _detached = false;
+        _lastSavedAt = DateTime.now();
+        await saveSidecar();
+      } while (_pdfDirty);
       return true;
     } catch (e) {
       _lastError = DocumentFileService.describeError(e);
+      await saveSidecar();
       return false;
     } finally {
       _saving = false;
       if (!_disposed) notifyListeners();
-      await saveSidecar();
     }
   }
 
   /// Removes Lumina's annotations from the PDF file (they stay in Lumina).
-  Future<bool> detachFromPdf() async {
+  Future<bool> detachFromPdf() => _enqueuePdf(_detach);
+
+  Future<bool> _detach() async {
     if (!canWrite) return false;
     _saving = true;
-    notifyListeners();
+    if (!_disposed) notifyListeners();
     try {
-      await files.revert(filePath);
+      sourceSignature = await files.revertWithSignature(filePath, expectedSourceSignature: sourceSignature);
       _embeddedHash = null;
       _pdfDirty = false;
       _detached = true;
@@ -608,7 +649,7 @@ class ReaderController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _sidecarDebounce?.cancel();
-    if (_loaded) unawaited(storage.saveBundle(filePath, _bundle()).catchError((Object _) {}));
+    if (_loaded) unawaited(storage.saveBundle(filePath, currentBundleSnapshot()).catchError((Object _) {}));
     super.dispose();
   }
 }

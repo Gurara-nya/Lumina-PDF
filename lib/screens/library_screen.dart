@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 
@@ -51,19 +52,53 @@ class _LibraryScreenState extends State<LibraryScreen> {
         return;
       }
       if (!mounted) return;
-      final removed = await showAppAlert<bool>(
+      final choice = await showAppAlert<String>(
         context: context,
         title: '找不到文件',
         message: '“${doc.title}”可能已被移动或删除。\n${doc.path}',
-        actions: const [AlertAction('保留', false), AlertAction('从书架移除', true, preferred: true, destructive: true)],
+        actions: const [
+          AlertAction('保留', 'keep'),
+          AlertAction('重新定位…', 'relocate', preferred: true),
+          AlertAction('从书架移除', 'remove', destructive: true),
+        ],
       );
-      if (removed == true) await app.removeRecent(doc.path);
+      if (!mounted) return;
+      if (choice == 'remove') {
+        await app.removeRecent(doc.path);
+      } else if (choice == 'relocate') {
+        await _relocate(doc, openAfter: true, origin: origin);
+      }
       return;
     }
     try {
       await app.openDocument(doc.path, customTitle: doc.title, isSample: doc.isSample, origin: origin);
     } catch (e) {
       if (mounted) AppToast.show(context, '打开失败：$e', kind: ToastKind.error);
+    }
+  }
+
+  Future<void> _relocate(RecentDocument doc, {bool openAfter = false, Rect? origin}) async {
+    final picked = await FilePicker.pickFile(
+      dialogTitle: '重新定位“${doc.title}”',
+      type: FileType.custom,
+      allowedExtensions: const ['pdf'],
+    );
+    final nextPath = picked?.path;
+    if (picked == null || nextPath == null || nextPath.isEmpty || !mounted) return;
+    final resolvedPath = Platform.isAndroid ? await app.importPickedPdf(nextPath) : nextPath;
+    if (!mounted) return;
+    final ok = await app.relocateRecent(doc.path, resolvedPath);
+    if (!mounted) return;
+    if (!ok) {
+      AppToast.show(context, '无法重新定位：目标文件无效或已在书架中', kind: ToastKind.warning);
+      return;
+    }
+    AppToast.show(context, '已重新关联文件，书签与本地批注已保留', kind: ToastKind.success);
+    if (openAfter) {
+      final updated = app.recentDocuments.where((d) => p.equals(d.path, p.normalize(resolvedPath))).firstOrNull;
+      if (updated != null) {
+        await app.openDocument(updated.path, customTitle: updated.title, isSample: updated.isSample, origin: origin);
+      }
     }
   }
 
@@ -80,19 +115,31 @@ class _LibraryScreenState extends State<LibraryScreen> {
       if (mounted) AppToast.show(context, '找不到文件，可能已被移动或删除', kind: ToastKind.warning);
       return;
     }
-    final file = await app.shareablePdf(doc.path, title: doc.title);
-    final ok = await SystemShare.file(file, title: doc.title, origin: origin);
+    final prepared = await app.prepareShareablePdf(doc.path, title: doc.title);
+    if (!mounted) return;
+    if (prepared.usedFallback) {
+      final proceed = await showAppAlert<bool>(
+        context: context,
+        title: '无法生成带最新批注的副本',
+        message: '原因：${prepared.error ?? '未知错误'}\n是否改为分享原始 PDF 文件？',
+        actions: const [AlertAction('取消', false), AlertAction('分享原文件', true, preferred: true)],
+      );
+      if (proceed != true || !mounted) return;
+    }
+    final ok = await SystemShare.file(prepared.path, title: doc.title, origin: origin);
     if (!ok && mounted) AppToast.show(context, '无法打开系统分享', kind: ToastKind.error);
   }
 
   Future<void> _docMenu(BuildContext anchor, RecentDocument doc, [GlassMenuDrag? drag]) async {
     final anchorRect = globalRectOf(anchor);
+    final missing = !doc.isSample && !File(doc.path).existsSync();
     final v = await showGlassMenu<String>(
       context: anchor,
       anchor: anchorRect,
       drag: drag,
       entries: [
         const MenuItem(value: 'open', label: '打开', icon: Icons.menu_book_rounded),
+        if (missing) const MenuItem(value: 'relocate', label: '重新定位文件…', icon: Icons.find_replace_rounded),
         MenuItem(value: 'pin', label: doc.pinned ? '取消置顶' : '置顶', icon: doc.pinned ? Icons.push_pin : Icons.push_pin_outlined),
         const MenuItem(value: 'rename', label: '重命名…', icon: Icons.drive_file_rename_outline_rounded),
         const MenuItem(value: 'share', label: '分享…', icon: Icons.ios_share_rounded),
@@ -106,18 +153,24 @@ class _LibraryScreenState extends State<LibraryScreen> {
     switch (v) {
       case 'open':
         await _open(doc, origin: anchorRect);
+      case 'relocate':
+        await _relocate(doc, origin: anchorRect);
       case 'pin':
         await app.togglePinRecent(doc.path);
       case 'rename':
         final ctrl = TextEditingController(text: doc.title);
-        final ok = await showAppAlert<bool>(
-          context: context,
-          title: '重命名',
-          message: '只修改书架中显示的名称，不会改动文件。',
-          content: TextField(controller: ctrl, autofocus: true),
-          actions: const [AlertAction('取消', false), AlertAction('保存', true, preferred: true)],
-        );
-        if (ok == true) await app.renameRecent(doc.path, ctrl.text);
+        try {
+          final ok = await showAppAlert<bool>(
+            context: context,
+            title: '重命名',
+            message: '只修改书架中显示的名称，不会改动文件。',
+            content: TextField(controller: ctrl, autofocus: true),
+            actions: const [AlertAction('取消', false), AlertAction('保存', true, preferred: true)],
+          );
+          if (ok == true) await app.renameRecent(doc.path, ctrl.text);
+        } finally {
+          ctrl.dispose();
+        }
       case 'share':
         await _share(doc, anchorRect);
       case 'reveal':

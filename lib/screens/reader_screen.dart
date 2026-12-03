@@ -160,6 +160,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   ({int pointer, Offset origin, Duration start, String id})? _pendingPreview;
   Timer? _autoSave;
   double? _lastTop;
+  int _lastAutoSaveVersion = 0;
+  String? _sessionPassword;
+  int _passwordAttempts = 0;
 
   AppController get _app => widget.app;
   OpenDocumentTab get _tab => widget.tab;
@@ -184,6 +187,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       storage: _app.storage,
       files: _app.files,
       canWrite: _tab.status == TabStatus.ready && _tab.canWrite,
+      sourceSignature: _tab.sourceSignature,
       author: prefs.effectiveAuthor,
       initialColorMode: prefs.readingColorMode,
       initialLayout: prefs.layoutMode,
@@ -207,6 +211,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     super.didUpdateWidget(oldWidget);
     if (oldWidget.tab.status != TabStatus.ready && _tab.status == TabStatus.ready) {
       _c.canWrite = _tab.canWrite;
+      _c.sourceSignature = _tab.sourceSignature ?? _c.sourceSignature;
       _arrive();
       _loadState();
     }
@@ -222,6 +227,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     if (_stateLoaded) return;
     _stateLoaded = true;
     await _c.loadPersistedState(_tab.embedded, snapshot: _tab.initialBundle);
+    if (mounted && _c.isLoaded) {
+      _app.registerLiveBundle(_tab.id, _c.currentBundleSnapshot);
+    }
     _revealRequested();
   }
 
@@ -273,6 +281,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _app.unregisterFlusher(_tab.id);
+    _app.unregisterLiveBundle(_tab.id);
     _autoSave?.cancel();
     _c.removeListener(_onReaderChanged);
     _loadingHint?.cancel();
@@ -285,7 +294,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _handleDrag.dispose();
     _pageTouched.dispose();
     _selectionPages.dispose();
-    unawaited(_flushToPdf());
+    if (_app.prefs.autoSaveToPdf && _c.isLoaded && _c.pdfDirty && _c.canWrite) {
+      unawaited(_c.saveToPdf());
+    }
     _c.dispose();
     _focus.dispose();
     super.dispose();
@@ -294,7 +305,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   // ------------------------------------------------------------- listeners
 
   void _onReaderChanged() {
-    if (_c.pdfDirty && _app.prefs.autoSaveToPdf && context.isDesktop) {
+    final v = _c.mutationVersion;
+    if (_c.pdfDirty && _app.prefs.autoSaveToPdf && _c.canWrite && v != _lastAutoSaveVersion) {
+      _lastAutoSaveVersion = v;
       _autoSave?.cancel();
       _autoSave = Timer(const Duration(seconds: 25), () => unawaited(_flushToPdf()));
     }
@@ -349,12 +362,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     return out;
   }
 
-  /// Everything this reader still holds: its sidecar (marks, bookmarks and
-  /// reading position, which otherwise wait for a short debounce) and, with
-  /// auto-write on, the PDF. Called when the app exits or is hidden.
+  /// Everything this reader still holds: persist the lightweight sidecar first
+  /// (so marks, bookmarks and reading position are safe even if a slow PDF
+  /// write hits the exit timeout), then flush the PDF when auto-write is on.
   Future<void> _saveAll() async {
-    await _flushToPdf();
     await _c.saveSidecar();
+    await _flushToPdf();
   }
 
   Future<void> _flushToPdf() async {
@@ -365,7 +378,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   Future<void> _saveNow() async {
     if (!_c.canWrite) {
-      AppToast.show(context, '此文件不可写入（只读或已加密），可用“另存为带批注 PDF”。', kind: ToastKind.warning);
+      final msg = _tab.embedded.encrypted
+          ? '此 PDF 已加密，无法原地写入标准批注；可使用「导出图片版 PDF」或「导出 Markdown」。'
+          : _tab.embedded.reconstructed
+              ? '此 PDF 结构有损（仅恢复阅读），为保护原件已禁用原地写回；批注保存在 Lumina 中，可导出图片版 PDF 或 Markdown。'
+              : '此文件只读，无法原地写入；可用「另存为带批注 PDF」。';
+      AppToast.show(context, msg, kind: ToastKind.warning);
       return;
     }
     final ok = await _c.saveToPdf(quotes: await _computeQuotes(), force: true);
@@ -411,13 +429,14 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   }
 
   /// Shares the PDF as Lumina shows it: the file itself once the marks are
-  /// written into it, otherwise an annotated copy.
+  /// written into it, otherwise an annotated copy (including an empty mark
+  /// list when every mark was just deleted locally).
   Future<void> _sharePdf([Rect? origin]) async {
     await _flushToPdf();
     var path = _tab.path;
     final marks = _c.annotations;
-    final written = !_c.pdfDirty && _c.syncState != PdfSyncState.detached;
-    if (marks.isNotEmpty && !written) {
+    final needsCopy = _c.pdfDirty || _c.syncState == PdfSyncState.detached;
+    if (needsCopy) {
       try {
         path = await _app.files.shareCopy(
           _tab.path,
@@ -426,8 +445,15 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           fileName: '$_baseName.pdf',
           quotes: await _computeQuotes(),
         );
-      } catch (_) {
-        if (mounted) AppToast.show(context, '无法生成带批注的副本，将分享原文件', kind: ToastKind.warning);
+      } catch (e) {
+        if (!mounted) return;
+        final proceed = await showAppAlert<bool>(
+          context: context,
+          title: '无法生成带最新批注的副本',
+          message: '原因：${e.toString()}\n是否改为分享原始 PDF 文件？',
+          actions: const [AlertAction('取消', false), AlertAction('分享原文件', true, preferred: true)],
+        );
+        if (proceed != true || !mounted) return;
       }
     }
     final ok = await SystemShare.file(path, title: _baseName, origin: origin);
@@ -441,6 +467,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   }
 
   Future<void> _exportPdfCopy({required bool forAi}) async {
+    if (_tab.embedded.encrypted) {
+      AppToast.show(context, '加密 PDF 不支持写入标准批注，请改用「导出图片版 PDF」或「导出 Markdown」。', kind: ToastKind.warning);
+      return;
+    }
     final quotes = await _computeQuotes();
     try {
       final path = await _app.files.exportCopy(
@@ -467,7 +497,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   }
 
   Future<void> _exportFlattened() async {
+    if (_document == null) {
+      AppToast.show(context, '文档尚未加载或解锁，请先打开文档后再导出图片版 PDF', kind: ToastKind.warning);
+      return;
+    }
     final progress = ValueNotifier<String>('正在准备…');
+    var dialogOpen = true;
     unawaited(showGlassDialog<void>(
       context: context,
       dismissible: false,
@@ -483,22 +518,45 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           ],
         ),
       ),
-    ));
+    ).whenComplete(() => dialogOpen = false));
+    void closeDialog() {
+      if (dialogOpen && mounted) {
+        dialogOpen = false;
+        Navigator.of(context, rootNavigator: true).pop();
+      }
+    }
+
     try {
+      final cachedPassword = _sessionPassword;
+      var triedPassword = false;
       final bytes = await PdfExportService().exportFlattened(
         sourcePath: _tab.renderPath ?? _tab.path,
         documentTitle: _baseName,
         annotations: _c.annotations,
+        passwordProvider: cachedPassword == null
+            ? null
+            : () {
+                if (triedPassword) return null;
+                triedPassword = true;
+                return cachedPassword;
+              },
         onProgress: (i, n) => progress.value = '正在合成第 $i / $n 页',
       );
-      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+      closeDialog();
+      if (!mounted) return;
       final path = await _app.files.saveBytesWithPicker(bytes, fileName: '${_baseName}_图片版.pdf', mimeType: 'application/pdf', dialogTitle: '导出图片版 PDF');
-      if (mounted && path != null) AppToast.show(context, '已导出图片版 PDF', kind: ToastKind.success);
-    } catch (e) {
-      if (mounted) {
-        Navigator.of(context, rootNavigator: true).pop();
-        AppToast.show(context, '导出失败：$e', kind: ToastKind.error);
+      if (mounted && path != null) {
+        AppToast.show(
+          context,
+          '已导出图片版 PDF',
+          kind: ToastKind.success,
+          actionLabel: Platform.isWindows ? '显示' : null,
+          onAction: () => _app.revealInFolder(path),
+        );
       }
+    } catch (e) {
+      closeDialog();
+      if (mounted) AppToast.show(context, '导出失败：$e', kind: ToastKind.error);
     } finally {
       progress.dispose();
     }
@@ -847,7 +905,16 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       page.loadStructuredText().then((text) {
         _loadingSelectionPages.remove(p);
         if (!mounted || !identical(doc, _document)) return;
+        _selectionCachedPages.remove(p);
         _selectionCachedPages[p] = text;
+        // Keep selection page cache bounded (max 16 pages), preserving active range endpoints.
+        while (_selectionCachedPages.length > 16) {
+          final victim = _selectionCachedPages.keys.firstWhere(
+            (k) => k != startPage && k != endPage && (k < lo || k > hi),
+            orElse: () => _selectionCachedPages.keys.first,
+          );
+          _selectionCachedPages.remove(victim);
+        }
         _selectionPages.value++;
       }).catchError((Object _) {
         _loadingSelectionPages.remove(p);
@@ -917,7 +984,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   // ------------------------------------------------------------- editors
 
   Future<void> _createNote(int page, NormPoint at, {String quote = ''}) async {
+    final doc = _document;
     final r = await showNoteEditor(context, initialColor: _c.activeColor == Colors.transparent ? AnnotationColors.swatches.first : (_c.activeTool == AnnotationTool.stickyNote ? _c.activeColor : AnnotationColors.swatches.first), page: page, quote: quote);
+    if (!mounted || !identical(doc, _document)) return;
     final draft = r?.value;
     if (draft == null || (draft.title.isEmpty && draft.content.isEmpty)) return;
     _c.addAnnotation(
@@ -938,11 +1007,13 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   }
 
   Future<void> _createTextBox(int page, NormPoint at) async {
+    final doc = _document;
     final r = await showTextBoxEditor(
       context,
       initialColor: _c.activeTool == AnnotationTool.textBox ? _c.activeColor : const Color(0xFF1E293B),
       initialFontSize: _c.textFontSize,
     );
+    if (!mounted || !identical(doc, _document)) return;
     final draft = r?.value;
     if (draft == null || draft.text.trim().isEmpty) return;
     _c.setTextFontSize(draft.fontSize);
@@ -964,23 +1035,28 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   }
 
   Future<void> _editAnnotation(PdfAnnotation a) async {
+    final doc = _document;
     switch (a) {
       case StickyNoteAnnotation():
         final r = await showNoteEditor(context, existing: a, initialColor: a.color, page: a.pageNumber);
-        if (r == null) return;
+        if (!mounted || !identical(doc, _document) || r == null) return;
+        final current = _c.annotations.where((x) => x.id == a.id).firstOrNull;
+        if (current is! StickyNoteAnnotation) return;
         if (r.delete) {
-          _deleteWithUndo(a);
+          _deleteWithUndo(current);
         } else if (r.value != null) {
-          _c.updateAnnotation(a.copyWith(title: r.value!.title, content: r.value!.content, colorValue: r.value!.color.toARGB32()));
+          _c.updateAnnotation(current.copyWith(title: r.value!.title, content: r.value!.content, colorValue: r.value!.color.toARGB32()));
         }
       case TextBoxAnnotation():
         final r = await showTextBoxEditor(context, existing: a, initialColor: a.color, initialFontSize: a.fontSize);
-        if (r == null) return;
+        if (!mounted || !identical(doc, _document) || r == null) return;
+        final current = _c.annotations.where((x) => x.id == a.id).firstOrNull;
+        if (current is! TextBoxAnnotation) return;
         if (r.delete) {
-          _deleteWithUndo(a);
+          _deleteWithUndo(current);
         } else if (r.value != null) {
           final d = r.value!;
-          _c.updateAnnotation(a.copyWith(text: d.text, fontSize: d.fontSize, colorValue: d.color.toARGB32(), hasBackground: d.background));
+          _c.updateAnnotation(current.copyWith(text: d.text, fontSize: d.fontSize, colorValue: d.color.toARGB32(), hasBackground: d.background));
         }
       default:
         await _editComment(a);
@@ -988,15 +1064,16 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   }
 
   Future<void> _editComment(PdfAnnotation a) async {
+    final doc = _document;
     String quote = '';
     final idx = await _text?.page(a.pageNumber);
     if (idx != null) {
       final ctx = idx.contextFor(a);
       quote = ctx.quote.isNotEmpty ? ctx.quote : ctx.sentence;
     }
-    if (!mounted) return;
+    if (!mounted || !identical(doc, _document)) return;
     final comment = await showCommentEditor(context, a, quote: quote);
-    if (comment == null) return;
+    if (!mounted || !identical(doc, _document) || comment == null) return;
     final current = _c.annotations.where((x) => x.id == a.id).firstOrNull;
     if (current != null) _c.updateAnnotation(current.copyWithCommon(comment: comment));
   }
@@ -1017,14 +1094,118 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   List<MenuEntry<String>> get _exports => [
     if (_c.canWrite) MenuItem(value: 'save', label: '写入当前 PDF', icon: Icons.save_alt_rounded, shortcut: 'Ctrl+S'),
-    const MenuItem(value: 'copy_pdf', label: '另存为带批注 PDF…', icon: Icons.picture_as_pdf_outlined),
-    const MenuItem(value: 'ai', label: '导出给 AI…', icon: Icons.smart_toy_outlined),
+    if (!_tab.embedded.encrypted) ...[
+      const MenuItem(value: 'copy_pdf', label: '另存为带批注 PDF…', icon: Icons.picture_as_pdf_outlined),
+      const MenuItem(value: 'ai', label: '导出给 AI…', icon: Icons.smart_toy_outlined),
+    ],
     const MenuItem(value: 'flat', label: '导出图片版 PDF…', icon: Icons.image_outlined),
     const MenuDivider(),
     const MenuItem(value: 'md', label: '导出 Markdown…', icon: Icons.description_outlined),
     const MenuItem(value: 'md_copy', label: '复制为 Markdown', icon: Icons.content_paste_rounded),
     const MenuItem(value: 'md_share', label: '分享批注 Markdown…', icon: Icons.ios_share_rounded),
   ];
+
+  void _fitWidth() {
+    if (!_viewer.isReady || _viewer.layout.pageLayouts.isEmpty) return;
+    final idx = ((_viewer.pageNumber ?? _c.currentPage) - 1).clamp(0, _viewer.layout.pageLayouts.length - 1);
+    final pageRect = _viewer.layout.pageLayouts[idx];
+    if (pageRect.width <= 0) return;
+    final viewW = _viewer.visibleRect.width * _viewer.currentZoom;
+    if (viewW <= 40) return;
+    final targetZoom = ((viewW - 40) / pageRect.width).clamp(0.25, 8.0);
+    final centerY = _viewer.centerPosition.dy.clamp(pageRect.top, pageRect.bottom);
+    _viewer.setZoom(Offset(pageRect.center.dx, centerY), targetZoom);
+  }
+
+  void _fitPage() {
+    if (!_viewer.isReady || _viewer.layout.pageLayouts.isEmpty) return;
+    final idx = ((_viewer.pageNumber ?? _c.currentPage) - 1).clamp(0, _viewer.layout.pageLayouts.length - 1);
+    final pageRect = _viewer.layout.pageLayouts[idx];
+    if (pageRect.width <= 0 || pageRect.height <= 0) return;
+    final viewW = _viewer.visibleRect.width * _viewer.currentZoom;
+    final viewH = _viewer.visibleRect.height * _viewer.currentZoom;
+    if (viewW <= 40 || viewH <= 40) return;
+    final targetZoom = math.min((viewW - 40) / pageRect.width, (viewH - 48) / pageRect.height).clamp(0.25, 8.0);
+    _viewer.setZoom(pageRect.center, targetZoom);
+  }
+
+  void _resetZoom() {
+    if (!_viewer.isReady) return;
+    _viewer.setZoom(_viewer.centerPosition, 1.0);
+  }
+
+  Future<String?> _requestPassword() async {
+    if (!mounted) return null;
+    final retry = _passwordAttempts > 0;
+    if (retry) _sessionPassword = null;
+    _passwordAttempts++;
+    final ctrl = TextEditingController();
+    var obscure = true;
+    try {
+      final result = await showGlassDialog<String>(
+        context: context,
+        dismissible: false,
+        maxWidth: 380,
+        builder: (context) => StatefulBuilder(
+          builder: (context, setModalState) => Padding(
+            padding: const EdgeInsets.all(22),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    const IconWell(icon: Icons.lock_outline_rounded, size: 36),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('输入 PDF 密码', style: context.text.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                          Text(
+                            retry ? '密码不正确，请重新输入' : '此文档已加密，输入密码后即可阅读',
+                            style: context.text.bodySmall?.copyWith(color: retry ? context.scheme.error : null),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: ctrl,
+                  autofocus: true,
+                  obscureText: obscure,
+                  onSubmitted: (v) => Navigator.of(context).pop(v),
+                  decoration: InputDecoration(
+                    hintText: '文档密码',
+                    suffixIcon: IconButton(
+                      tooltip: obscure ? '显示密码' : '隐藏密码',
+                      icon: Icon(obscure ? Icons.visibility_outlined : Icons.visibility_off_outlined, size: 20),
+                      onPressed: () => setModalState(() => obscure = !obscure),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 18),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    PillButton(label: '取消', style: PillStyle.plain, compact: true, onPressed: () => Navigator.of(context).pop(null)),
+                    const SizedBox(width: 8),
+                    PillButton(label: '打开', compact: true, onPressed: () => Navigator.of(context).pop(ctrl.text)),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      _sessionPassword = result;
+      return result;
+    } finally {
+      ctrl.dispose();
+    }
+  }
 
   Future<void> _showMoreMenu(BuildContext anchor, [GlassMenuDrag? drag]) async {
     final pane = _panes.primary;
@@ -1049,6 +1230,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           entries: [
             const MenuItem(value: 'navigation', label: '页面 · 目录 · 批注', icon: Icons.view_sidebar_outlined),
             const MenuItem(value: 'jump', label: '跳转到页面…', icon: Icons.numbers_rounded, shortcut: 'Ctrl+G'),
+            const MenuDivider(),
+            const MenuItem(value: 'fitWidth', label: '适应宽度', icon: Icons.fit_screen_outlined, shortcut: 'Ctrl+Shift+2'),
+            const MenuItem(value: 'fitPage', label: '适应整页', icon: Icons.crop_free_rounded, shortcut: 'Ctrl+Shift+3'),
             if (_history.canBack) const MenuItem(value: 'historyBack', label: '返回上一处', icon: Icons.undo_rounded),
             if (_history.canForward) const MenuItem(value: 'historyForward', label: '前进到下一处', icon: Icons.redo_rounded),
             if (_app.openTabs.length > 1)
@@ -1082,7 +1266,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           entries: [
             if (context.isDesktop)
               const MenuItem(value: 'keys', label: '键盘快捷键', icon: Icons.keyboard_outlined, shortcut: 'F1'),
-            if (_c.canWrite && _tab.embedded.hash != null || _c.syncState == PdfSyncState.synced)
+            if (_c.canWrite && (_tab.embedded.hash != null || _c.syncState == PdfSyncState.synced))
               const MenuItem(value: 'detach', label: '从文件移除 Lumina 批注…', icon: Icons.restore_rounded),
             const MenuItem(value: 'close', label: '关闭文档', icon: Icons.close_rounded, shortcut: 'Ctrl+W'),
           ],
@@ -1104,6 +1288,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         _showPanel(_c.panel);
       case 'jump':
         await _promptJump();
+      case 'fitWidth':
+        _fitWidth();
+      case 'fitPage':
+        _fitPage();
       case 'historyBack':
         _historyStep(false);
       case 'historyForward':
@@ -1220,6 +1408,42 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                 selected: _c.layoutMode,
                 onChanged: _c.setLayoutMode,
               ),
+              SectionLabel(
+                '缩放适配',
+                trailing: StatusChip(label: '${(_c.zoom * 100).round()}%'),
+              ),
+              Row(
+                children: [
+                  Expanded(
+                    child: PillButton(
+                      label: '适应宽度',
+                      icon: Icons.fit_screen_outlined,
+                      style: PillStyle.tonal,
+                      compact: true,
+                      onPressed: _fitWidth,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: PillButton(
+                      label: '适应整页',
+                      icon: Icons.crop_free_rounded,
+                      style: PillStyle.tonal,
+                      compact: true,
+                      onPressed: _fitPage,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: PillButton(
+                      label: '100%',
+                      style: PillStyle.tonal,
+                      compact: true,
+                      onPressed: _resetZoom,
+                    ),
+                  ),
+                ],
+              ),
               const SectionLabel('页面滤镜（批注保持原色）'),
               Row(
                 children: [
@@ -1299,7 +1523,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
             ('Alt + ← / →', '返回 / 前进到上次跳转的位置'),
             ('Ctrl + Z / Ctrl + Y', '撤销 / 重做'),
             ('Ctrl + B', '书签'),
-            ('Ctrl + = / - / 0', '放大 / 缩小 / 重置'),
+            ('Ctrl + = / - / 0', '放大 / 缩小 / 重置为 100%'),
+            ('Ctrl + Shift + 2 / 3', '适应宽度 / 适应整页'),
             ('Delete', '删除选中的批注'),
             ('Ctrl + Tab / Ctrl + W', '切换 / 关闭文档'),
             ('Esc', '取消选择、退出工具或搜索'),
@@ -1440,7 +1665,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     const SingleActivator(LogicalKeyboardKey.keyB, control: true): () => _c.toggleBookmark(_c.currentPage),
     const SingleActivator(LogicalKeyboardKey.equal, control: true): () => _viewer.isReady ? _viewer.zoomUp() : null,
     const SingleActivator(LogicalKeyboardKey.minus, control: true): () => _viewer.isReady ? _viewer.zoomDown() : null,
-    const SingleActivator(LogicalKeyboardKey.digit0, control: true): () => _viewer.isReady ? _viewer.setZoom(_viewer.centerPosition, 1.0) : null,
+    const SingleActivator(LogicalKeyboardKey.digit0, control: true): _resetZoom,
+    const SingleActivator(LogicalKeyboardKey.digit1, control: true, shift: true): _resetZoom,
+    const SingleActivator(LogicalKeyboardKey.digit2, control: true, shift: true): _fitWidth,
+    const SingleActivator(LogicalKeyboardKey.digit3, control: true, shift: true): _fitPage,
     const SingleActivator(LogicalKeyboardKey.keyW, control: true): _close,
     const SingleActivator(LogicalKeyboardKey.tab, control: true): () => _app.cycleTab(1),
     const SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true): () => _app.cycleTab(-1),
@@ -1780,6 +2008,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     final pdf = PdfViewer.file(
       render,
       controller: _viewer,
+      passwordProvider: _requestPassword,
       initialPageNumber: _tab.initialPage.clamp(1, 1 << 20),
       params: PdfViewerParams(
         isVisible: widget.painting ?? widget.isActive,

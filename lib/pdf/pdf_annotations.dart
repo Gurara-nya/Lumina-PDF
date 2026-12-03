@@ -47,6 +47,8 @@ class EmbeddedAnnotations {
     required this.luminaBase,
     required this.encrypted,
     required this.pageCount,
+    this.reconstructed = false,
+    this.sourceSignature,
   });
 
   final List<PdfAnnotation> lumina;
@@ -60,6 +62,14 @@ class EmbeddedAnnotations {
   final int? luminaBase;
   final bool encrypted;
   final int pageCount;
+  final bool reconstructed;
+  final String? sourceSignature;
+
+  EmbeddedAnnotations withSourceSignature(String value) => EmbeddedAnnotations(
+    lumina: lumina, foreign: foreign, hash: hash, luminaBase: luminaBase,
+    encrypted: encrypted, pageCount: pageCount, reconstructed: reconstructed,
+    sourceSignature: value,
+  );
 
   static const empty = EmbeddedAnnotations(
     lumina: [],
@@ -508,11 +518,20 @@ bool _isLuminaAnnot(PdfDict? d) {
 }
 
 /// Returns Lumina's base offset when the newest revisions were written by it.
+const _revisionPrefix = '\n%Lumina-Revision-SHA256 ';
+const _sealLength = _revisionPrefix.length + 64 + 1;
+
 int? _luminaBaseOf(PdfFile file, Uint8List bytes) {
+  if (file.reconstructed || file.isEncrypted) return null;
   final base = file.trailer['LuminaBase'];
-  if (base is! PdfNum) return null;
+  final rev = file.trailer['LuminaRev'];
+  final prev = file.trailer['Prev'];
+  if (base is! PdfNum || rev is! PdfStr || prev is! PdfNum ||
+      !RegExp(r'^[0-9a-f]{16}$').hasMatch(rev.text)) {
+    return null;
+  }
   final b = base.intValue;
-  if (b <= 0 || b >= bytes.length) return null;
+  if (b <= 0 || b > file.startXref || b >= bytes.length || prev.intValue >= b) return null;
   // The base must end a revision: "%%EOF" followed by optional whitespace.
   var p = b - 1;
   while (p > 0 && (bytes[p] == 0x0A || bytes[p] == 0x0D || bytes[p] == 0x20)) {
@@ -520,7 +539,21 @@ int? _luminaBaseOf(PdfFile file, Uint8List bytes) {
   }
   if (p < 4) return null;
   final tail = latin1.decode(bytes.sublist(p - 4, p + 1));
-  return tail == '%%EOF' ? b : null;
+  if (tail != '%%EOF') return null;
+  final previousEnd = latin1.decode(Uint8List.sublistView(bytes, math.max(0, p - 100), p + 1));
+  final previousStart = RegExp(r'startxref\s+(\d+)\s+%%EOF$').firstMatch(previousEnd);
+  if (int.tryParse(previousStart?.group(1) ?? '') != prev.intValue) return null;
+  final end = latin1.decode(Uint8List.sublistView(bytes, math.max(b, bytes.length - 100)));
+  final finalStart = RegExp(r'startxref\s+(\d+)\s+%%EOF\s*$').firstMatch(end);
+  if (int.tryParse(finalStart?.group(1) ?? '') != file.startXref) return null;
+
+  // Legacy revisions have no seal. Keep their bytes: removing the editable
+  // annotations by incremental update still preserves unrelated PDF edits.
+  if (bytes.length < b + _sealLength) return null;
+  final prefix = latin1.decode(Uint8List.sublistView(bytes, b, b + _sealLength));
+  if (!prefix.startsWith(_revisionPrefix) || !prefix.endsWith('\n')) return null;
+  final digest = sha256.convert(Uint8List.sublistView(bytes, b + _sealLength));
+  return prefix == '$_revisionPrefix$digest\n' ? b : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -547,6 +580,7 @@ abstract final class PdfAnnotationIO {
         hash: null,
         luminaBase: null,
         encrypted: true,
+        reconstructed: file.reconstructed,
         pageCount: _safePageCount(file),
       );
     }
@@ -581,16 +615,22 @@ abstract final class PdfAnnotationIO {
         foreign.add(_readForeign(file, d, subtype, mapper, i + 1));
       }
     }
-    fingerprints.sort();
-    final hash = fingerprints.isEmpty ? null : sha1.convert(utf8.encode(fingerprints.join('\u0001'))).toString();
+    final hash = _hash(fingerprints);
     return EmbeddedAnnotations(
       lumina: lumina,
       foreign: foreign,
       hash: hash,
       luminaBase: _luminaBaseOf(file, bytes),
       encrypted: false,
+      reconstructed: file.reconstructed,
       pageCount: pages.length,
     );
+  }
+
+  static String? _hash(List<String> encoded) {
+    if (encoded.isEmpty) return null;
+    encoded.sort();
+    return sha1.convert(utf8.encode(encoded.join('\u0001'))).toString();
   }
 
   static int _safePageCount(PdfFile file) {
@@ -670,6 +710,12 @@ abstract final class PdfAnnotationIO {
     Uint8List bytes,
     List<PdfAnnotation> annotations, {
     AnnotationWriteOptions options = const AnnotationWriteOptions(),
+  }) => writeWithHash(bytes, annotations, options: options).bytes;
+
+  static ({Uint8List bytes, String? hash}) writeWithHash(
+    Uint8List bytes,
+    List<PdfAnnotation> annotations, {
+    AnnotationWriteOptions options = const AnnotationWriteOptions(),
   }) {
     var file = PdfFile.parse(bytes);
     if (file.isEncrypted) {
@@ -682,37 +728,45 @@ abstract final class PdfAnnotationIO {
       file = PdfFile.parse(base);
     }
     final pages = file.pages();
-    final update = _Update(file, base.length);
+    if (file.reconstructed) throw PdfFormatError('该 PDF 需要修复，仅支持只读打开');
+    final update = _Update(file, base.length + _sealLength);
     final byPage = <int, List<PdfAnnotation>>{};
     for (final a in annotations) {
       if (a.pageNumber < 1 || a.pageNumber > pages.length) continue;
       byPage.putIfAbsent(a.pageNumber, () => []).add(a);
     }
-    _rewritePages(file, update, byPage, options);
-    if (options.appendIndexPages && annotations.isNotEmpty) {
-      _appendIndexPages(file, update, pages, annotations, options);
+    final fingerprints = <String>[];
+    final written = <PdfAnnotation>[];
+    _rewritePages(file, update, byPage, options, pages: pages, fingerprints: fingerprints, written: written);
+    if (file.reconstructed) throw PdfFormatError('无法安全更新修复过的 PDF 对象');
+    if (options.appendIndexPages && written.isNotEmpty) {
+      _appendIndexPages(file, update, pages, written, options);
     }
     final rev = sha1.convert(utf8.encode('${DateTime.now().microsecondsSinceEpoch}${annotations.length}')).toString();
     final tail = update.build({
       'LuminaBase': PdfNum(base.length),
       'LuminaRev': PdfStr.ascii(rev.substring(0, 16)),
     });
-    return (BytesBuilder(copy: false)
+    final output = (BytesBuilder(copy: false)
           ..add(base)
+          ..add(latin1.encode('$_revisionPrefix${sha256.convert(tail)}\n'))
           ..add(tail))
         .takeBytes();
+    return (bytes: output, hash: _hash(fingerprints));
   }
 
   /// Removes everything Lumina wrote. Returns the original bytes exactly when
   /// the newest revisions are Lumina's own.
   static Uint8List removeLumina(Uint8List bytes) {
     final file = PdfFile.parse(bytes);
+    if (file.reconstructed || file.isEncrypted) throw PdfFormatError('无法安全还原此 PDF');
     final luminaBase = _luminaBaseOf(file, bytes);
     if (luminaBase != null) {
       final base = Uint8List.fromList(Uint8List.sublistView(bytes, 0, luminaBase));
       final again = PdfFile.parse(base);
       final update = _Update(again, base.length);
       _rewritePages(again, update, const {}, null);
+      if (again.reconstructed || again.isEncrypted) throw PdfFormatError('无法安全还原此 PDF');
       if (update.isEmpty) return base;
       return (BytesBuilder(copy: false)
             ..add(base)
@@ -721,6 +775,7 @@ abstract final class PdfAnnotationIO {
     }
     final update = _Update(file, bytes.length);
     _rewritePages(file, update, const {}, null);
+    if (file.reconstructed) throw PdfFormatError('无法安全还原此 PDF');
     if (update.isEmpty) return bytes;
     return (BytesBuilder(copy: false)
           ..add(bytes)
@@ -732,9 +787,12 @@ abstract final class PdfAnnotationIO {
     PdfFile file,
     _Update update,
     Map<int, List<PdfAnnotation>> byPage,
-    AnnotationWriteOptions? options,
-  ) {
-    final pages = file.pages();
+    AnnotationWriteOptions? options, {
+    List<PdfPageNode>? pages,
+    List<String>? fingerprints,
+    List<PdfAnnotation>? written,
+  }) {
+    pages ??= file.pages();
     for (var i = 0; i < pages.length; i++) {
       final page = pages[i];
       final existing = file.resolve(page.dict['Annots']);
@@ -754,8 +812,13 @@ abstract final class PdfAnnotationIO {
       final mapper = PageMapper(page);
       final newRefs = <PdfObj>[];
       for (final a in adds) {
-        final ref = _writeAnnotation(update, page.ref, mapper, a, options ?? const AnnotationWriteOptions());
-        if (ref != null) newRefs.add(ref);
+        final encoded = jsonEncode(a.toJson());
+        final ref = _writeAnnotation(update, page.ref, mapper, a, options ?? const AnnotationWriteOptions(), encoded);
+        if (ref != null) {
+          newRefs.add(ref);
+          fingerprints?.add(encoded);
+          written?.add(a);
+        }
       }
       final dict = page.dict.copy();
       final all = [...kept, ...newRefs];
@@ -778,6 +841,7 @@ abstract final class PdfAnnotationIO {
     PageMapper m,
     PdfAnnotation a,
     AnnotationWriteOptions o,
+    String encoded,
   ) {
     final author = a.author.isNotEmpty ? a.author : o.author;
     final quote = o.quoteResolver?.call(a) ?? '';
@@ -790,7 +854,7 @@ abstract final class PdfAnnotationIO {
       'CreationDate': PdfStr.ascii(_pdfDate(a.createdAt)),
       'F': const PdfNum(4),
       'Subj': PdfStr.text(a.typeLabel),
-      'LuminaData': PdfStr(Uint8List.fromList(utf8.encode(jsonEncode(a.toJson())))),
+      'LuminaData': PdfStr(Uint8List.fromList(utf8.encode(encoded))),
     };
 
     switch (a) {

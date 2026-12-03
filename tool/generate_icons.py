@@ -1,10 +1,17 @@
-"""Renders the Lumina PDF app icon for every platform from one description.
+"""Renders the Lumina PDF minimalist app icon for every platform from one SDF.
 
-The mark: a page with a folded corner and one highlighted line, under a
-liquid-glass lens that magnifies the text beneath it, on a blue-to-indigo
-tile. Every size is drawn directly from signed distance fields (no
-downscaling), so small sizes stay crisp; sizes under 32 px drop the text
-lines, which would only blur at that scale.
+Design ("One Cut-Corner Page, One Beam of Light"):
+  - Luminous azure-to-indigo superellipse tile with a subtle glass rim.
+  - Pure white document silhouette with a single clean diagonal top-right cut
+    (no cluttered text lines, no double-line flap, no overlapping lens).
+  - One bold horizontal luminous-gold highlight beam entering from the left
+    edge of the page with a pill-rounded tip — carrying "Lumina" (light) and
+    "annotation" in a single unmistakable stroke.
+  - Android 13 monochrome uses the exact same SDF: the cut-corner page minus
+    the rounded light-beam cutout.
+
+Every size is rasterized analytically from signed distance fields (zero
+downscaling blur), keeping 16 px taskbar icons razor-sharp.
 
     python tool/generate_icons.py           # writes into windows/, android/, branding/
     python tool/generate_icons.py --preview # also writes branding/icon-preview.png
@@ -29,29 +36,37 @@ def rgb(hex_color: str) -> np.ndarray:
     return np.array([int(h[i:i + 2], 16) for i in (0, 2, 4)], dtype=np.float64) / 255
 
 
-TILE_TOP_LEFT = rgb('#38A4FF')
-TILE_BOTTOM_RIGHT = rgb('#4F46E5')
+# Refined luminous palette
+TILE_TOP_LEFT = rgb('#38A8FF')
+TILE_MID = rgb('#3B74F6')
+TILE_BOTTOM_RIGHT = rgb('#4B3FE2')
+
 PAGE_TOP = rgb('#FFFFFF')
-PAGE_BOTTOM = rgb('#EDF2FF')
-FLAP_DARK = rgb('#BFCDF3')
-FLAP_LIGHT = rgb('#E9EFFF')
-INK = rgb('#9DB0DF')
-TITLE = rgb('#3F7BF0')
-HIGHLIGHT = rgb('#FFD43B')
-SHADOW = rgb('#141A5C')
+PAGE_BOTTOM = rgb('#EEF3FF')
 
-# Geometry in tile units (0..1, y down).
-# The page and lens sit a touch left of and below centre, so the pair
-# (the lens overhangs the page on the right) balances on the tile.
-OX, OY = -0.012, 0.016
-PAGE = (0.270 + OX, 0.170 + OY, 0.700 + OX, 0.785 + OY)  # left, top, right, bottom
-PAGE_RADIUS = 0.048
-FOLD = 0.120
-LENS_CENTER = (0.640 + OX, 0.565 + OY)
-LENS_RADIUS = 0.165
+BEAM_LEFT = rgb('#FF9F1C')
+BEAM_RIGHT = rgb('#FFD43B')
+BEAM_GLOW = rgb('#FFB72B')
+
+SHADOW = rgb('#121852')
+
+# Geometry in normalized tile coordinates (0..1, y down).
+# Centered optically on the tile with generous breathing room.
+PAGE_LEFT = 0.255
+PAGE_TOP_Y = 0.175
+PAGE_RIGHT = 0.745
+PAGE_BOTTOM_Y = 0.825
+PAGE_RADIUS = 0.068
+CUT_SIZE = 0.170  # Clean diagonal top-right chamfer (no inner flap line)
+
+# Single luminous highlight beam entering from the left edge of the page.
+# Bold enough to stay >= 2 physical px thick at 16 px.
+BEAM_Y = 0.585
+BEAM_HALF_H = 0.056
+BEAM_END_X = 0.625  # Center of right semicircular cap (tip reaches ~0.681)
 
 
-# --- distance fields --------------------------------------------------------
+# --- signed distance fields -------------------------------------------------
 
 def sd_round_rect(u, v, left, top, right, bottom, r):
     cx, cy = (left + right) / 2, (top + bottom) / 2
@@ -67,28 +82,29 @@ def sd_superellipse(u, v, cx, cy, half, n=5.0):
     return ((x ** n + y ** n) ** (1 / n) - 1) * half
 
 
-def sd_circle(u, v, cx, cy, r):
-    return np.hypot(u - cx, v - cy) - r
-
-
 def sd_capsule(u, v, ax, bx, y, r):
     x = np.clip(u, ax, bx)
     return np.hypot(u - x, v - y) - r
 
 
+def s_max(a, b, k):
+    """Smooth maximum for gently rounding the chamfer corners."""
+    if k <= 0:
+        return np.maximum(a, b)
+    h = np.maximum(k - np.abs(a - b), 0.0) / k
+    return np.maximum(a, b) + h * h * k * 0.25
+
+
 def sd_page(u, v):
-    left, top, right, bottom = PAGE
-    body = sd_round_rect(u, v, left, top, right, bottom, PAGE_RADIUS)
-    cut = ((u - right + FOLD) - (v - top)) / math.sqrt(2)
-    return np.maximum(body, cut)
+    body = sd_round_rect(u, v, PAGE_LEFT, PAGE_TOP_Y, PAGE_RIGHT, PAGE_BOTTOM_Y, PAGE_RADIUS)
+    cut = ((u - (PAGE_RIGHT - CUT_SIZE)) - (v - PAGE_TOP_Y)) / math.sqrt(2)
+    return s_max(body, cut, 0.022)
 
 
-def sd_flap(u, v):
-    left, top, right, bottom = PAGE
-    d1 = (right - FOLD) - u
-    d2 = v - (top + FOLD)
-    d3 = ((u - right + FOLD) - (v - top)) / math.sqrt(2)
-    return np.maximum(np.maximum(d1, d2), d3)
+def sd_beam(u, v, half_h=BEAM_HALF_H):
+    """Horizontal rounded beam entering flush from the page's left edge."""
+    # Extend slightly left of PAGE_LEFT so clipping to page produces a crisp left edge.
+    return sd_capsule(u, v, PAGE_LEFT - 0.12, BEAM_END_X, BEAM_Y, half_h)
 
 
 def coverage(d, px):
@@ -96,7 +112,6 @@ def coverage(d, px):
 
 
 def soft(d, blur):
-    """A shadow's falloff: 1 well inside, 0 beyond [blur] outside."""
     t = np.clip((d + blur) / (2 * blur), 0.0, 1.0)
     return 1 - t * t * (3 - 2 * t)
 
@@ -113,120 +128,76 @@ def lerp(a, b, t):
     return a + (b - a) * t[..., None]
 
 
-# --- the scene ----------------------------------------------------------------
+# --- rendering --------------------------------------------------------------
 
 def tile_colour(u, v):
-    t = np.clip(u * 0.5 + v * 0.5, 0, 1)
-    c = lerp(TILE_TOP_LEFT, TILE_BOTTOM_RIGHT, t)
-    glow = np.exp(-(((u - 0.20) ** 2) + ((v - 0.10) ** 2)) / 0.09)
-    c = c + (1 - c) * (0.30 * glow)[..., None]
-    return c * (1 - 0.10 * np.clip(v - 0.55, 0, 1))[..., None]
+    t = np.clip(u * 0.45 + v * 0.55, 0, 1)
+    c = np.where(
+        (t < 0.5)[..., None],
+        lerp(TILE_TOP_LEFT, TILE_MID, np.clip(t * 2, 0, 1)),
+        lerp(TILE_MID, TILE_BOTTOM_RIGHT, np.clip((t - 0.5) * 2, 0, 1)),
+    )
+    # Soft top-left luminous bloom
+    glow = np.exp(-(((u - 0.22) ** 2) + ((v - 0.14) ** 2)) / 0.11)
+    c = c + (1 - c) * (0.24 * glow)[..., None]
+    # Gentle depth at the lower edge
+    return c * (1 - 0.09 * np.clip(v - 0.58, 0, 1))[..., None]
 
 
-def lines(detail):
-    """(x0, x1, y, half-thickness, colour, highlighted) for the page's text."""
-    return [(x0 + OX, x1 + OX, y + OY, r, c, m) for x0, x1, y, r, c, m in _lines(detail)]
-
-
-def _lines(detail):
-    if detail == 'small':
-        # Only colour cues survive at 16-24 px: the title and the highlight.
-        return [
-            (0.340, 0.560, 0.330, 0.042, TITLE, False),
-            (0.340, 0.600, 0.565, 0.040, HIGHLIGHT, False),
-        ]
-    if detail == 'medium':
-        return [
-            (0.335, 0.520, 0.300, 0.030, TITLE, False),
-            (0.335, 0.630, 0.430, 0.024, INK, False),
-            (0.335, 0.640, 0.565, 0.034, HIGHLIGHT, False),
-            (0.335, 0.560, 0.690, 0.024, INK, False),
-        ]
-    return [
-        (0.335, 0.525, 0.300, 0.024, TITLE, False),
-        (0.335, 0.640, 0.390, 0.015, INK, False),
-        (0.335, 0.615, 0.455, 0.015, INK, False),
-        (0.335, 0.650, 0.565, 0.013, INK, True),
-        (0.335, 0.600, 0.660, 0.015, INK, False),
-        (0.335, 0.500, 0.725, 0.015, INK, False),
-    ]
-
-
-def scene(u, v, px, detail, tile=True, tile_margin=0.0, full_bleed=False):
-    """Everything under the lens: tile, page, fold and text."""
+def render_mark(u, v, px, small: bool, tile: bool = True, tile_margin: float = 0.0):
     out_rgb = np.zeros(u.shape + (3,))
     out_a = np.zeros(u.shape)
+
     if tile:
-        a = np.ones(u.shape) if full_bleed else coverage(sd_superellipse(u, v, 0.5, 0.5, 0.5 - tile_margin), px)
-        out_rgb, out_a = over(out_rgb, out_a, tile_colour(u, v), a)
+        d_tile = sd_superellipse(u, v, 0.5, 0.5, 0.5 - tile_margin)
+        tile_a = coverage(d_tile, px)
+        out_rgb, out_a = over(out_rgb, out_a, tile_colour(u, v), tile_a)
 
-    # The page and its shadow.
-    shade = soft(sd_page(u - 0.004, v - 0.020), 0.045) * 0.30
-    out_rgb, out_a = over(out_rgb, out_a, np.broadcast_to(SHADOW, u.shape + (3,)), shade)
-    left, top, right, bottom = PAGE
-    page_t = np.clip((v - top) / (bottom - top), 0, 1)
-    out_rgb, out_a = over(out_rgb, out_a, lerp(PAGE_TOP, PAGE_BOTTOM, page_t), coverage(sd_page(u, v), px))
+        # Delicate liquid-glass top inner highlight rim on larger icons
+        if not small:
+            rim_w = max(0.010, 1.3 * px)
+            rim = coverage(np.abs(d_tile + rim_w * 0.6) - rim_w * 0.5, px) * tile_a
+            light_facing = np.clip(1.0 - (u * 0.55 + v * 0.65), 0, 1) ** 1.8
+            white = np.broadcast_to(np.ones(3), u.shape + (3,))
+            out_rgb, out_a = over(out_rgb, out_a, white, rim * (0.05 + 0.18 * light_facing))
 
-    # Text, one line highlighted.
-    for x0, x1, y, r, colour, marked in lines(detail):
-        if marked:
-            # A highlighter stroke over the line: taller than the ink.
-            band = sd_round_rect(u, v, x0 - 0.016, y - 0.036, x1 + 0.016, y + 0.036, 0.016)
-            out_rgb, out_a = over(out_rgb, out_a, np.broadcast_to(HIGHLIGHT, u.shape + (3,)), coverage(band, px) * 0.95)
-        ink = rgb('#6F7FA8') if marked else colour
-        out_rgb, out_a = over(out_rgb, out_a, np.broadcast_to(ink, u.shape + (3,)), coverage(sd_capsule(u, v, x0, x1, y, r), px))
-
-    # The folded corner and the shadow it casts on the page.
-    flap_shade = soft(sd_flap(u + 0.006, v - 0.010), 0.018) * 0.22 * coverage(sd_page(u, v), px)
-    out_rgb, out_a = over(out_rgb, out_a, np.broadcast_to(SHADOW, u.shape + (3,)), flap_shade)
-    fold_t = np.clip(((u - (right - FOLD)) + ((top + FOLD) - v)) / (2 * FOLD), 0, 1)
-    out_rgb, out_a = over(out_rgb, out_a, lerp(FLAP_DARK, FLAP_LIGHT, fold_t), coverage(sd_flap(u, v), px))
-    return out_rgb, out_a
-
-
-def lens(u, v, px, detail, out_rgb, out_a, scene_fn):
-    cx, cy = LENS_CENTER
-    R = LENS_RADIUS
-    d = sd_circle(u, v, cx, cy, R)
-
-    # Drop shadow under the lens.
-    shade = soft(sd_circle(u - 0.010, v - 0.024, cx, cy, R), 0.040) * 0.34
+    # Page drop shadow
+    d_page = sd_page(u, v)
+    page_a = coverage(d_page, px)
+    shade = soft(sd_page(u - 0.004, v - 0.024), 0.052) * (0.24 if small else 0.30)
     out_rgb, out_a = over(out_rgb, out_a, np.broadcast_to(SHADOW, u.shape + (3,)), shade)
 
-    # Inside: the scene magnified at the centre and pulled in from beyond the
-    # rim near the edge, like a drop of liquid glass.
-    r = np.clip(np.hypot(u - cx, v - cy) / R, 0, 1)
-    zoom = 1.30
-    factor = 1 / zoom + (1.10 - 1 / zoom) * r ** 6
-    su, sv = cx + (u - cx) * factor, cy + (v - cy) * factor
-    inner_rgb, inner_a = scene_fn(su, sv, px * factor)
-    inner_rgb = inner_rgb + (1 - inner_rgb) * 0.07
-    inner = coverage(d, px)
-    out_rgb, out_a = over(out_rgb, out_a, inner_rgb, inner * inner_a + inner * (1 - inner_a) * 0.0)
+    # Pure cut-corner white page
+    page_t = np.clip((v - PAGE_TOP_Y) / (PAGE_BOTTOM_Y - PAGE_TOP_Y), 0, 1)
+    page_rgb = lerp(PAGE_TOP, PAGE_BOTTOM, page_t)
+    out_rgb, out_a = over(out_rgb, out_a, page_rgb, page_a)
 
-    # Rim: bright towards the light (top left), a darker line opposite.
-    angle = np.arctan2(v - cy, u - cx)
-    facing = 0.5 + 0.5 * np.cos(angle - math.radians(-135))
-    rim_w = max(0.013, 1.6 * px)
-    ring = coverage(np.abs(d + rim_w / 2) - rim_w / 2, px)
-    white = np.broadcast_to(np.ones(3), u.shape + (3,))
-    out_rgb, out_a = over(out_rgb, out_a, white, ring * (0.30 + 0.62 * facing ** 2))
-    edge = coverage(np.abs(d) - max(0.0035, 0.6 * px), px) * (1 - facing) * 0.35
-    out_rgb, out_a = over(out_rgb, out_a, np.broadcast_to(SHADOW, u.shape + (3,)), edge)
+    # Subtle warm ambient glow beneath the light beam on the paper (large icons)
+    half_h = 0.066 if small else BEAM_HALF_H
+    d_beam = sd_beam(u, v, half_h=half_h)
+    if not small:
+        beam_halo = soft(sd_beam(u, v - 0.010, half_h=half_h), 0.045) * 0.20 * page_a
+        out_rgb, out_a = over(out_rgb, out_a, np.broadcast_to(BEAM_GLOW, u.shape + (3,)), beam_halo)
 
-    if detail != 'small':
-        # A soft crescent of light just inside the rim, facing the light.
-        crescent = np.clip(1 + d / 0.040, 0, 1) ** 2 * inner * facing ** 3
-        out_rgb, out_a = over(out_rgb, out_a, white, crescent * 0.45)
+    # Single luminous highlight beam (clipped crisply to the page silhouette)
+    beam_a = coverage(d_beam, px) * page_a
+    beam_t = np.clip((u - PAGE_LEFT) / (BEAM_END_X + half_h - PAGE_LEFT), 0, 1)
+    beam_rgb = lerp(BEAM_LEFT, BEAM_RIGHT, beam_t)
+
+    # Subtle top specular sheen along the beam for liquid-glass tactility
+    if not small:
+        sheen_v = np.clip(1.0 - (v - (BEAM_Y - half_h)) / (half_h * 0.90), 0, 1) ** 2.4
+        beam_rgb = beam_rgb + (1 - beam_rgb) * (0.20 * sheen_v)[..., None]
+
+    out_rgb, out_a = over(out_rgb, out_a, beam_rgb, beam_a)
+
+    # Crisp glass inner edge along the page's top-left (subtle polish on large icons)
+    if not small:
+        white = np.broadcast_to(np.ones(3), u.shape + (3,))
+        top_edge = np.clip(1.0 + d_page / 0.018, 0, 1) * page_a * np.clip(1.0 - page_t * 1.6, 0, 1)
+        out_rgb, out_a = over(out_rgb, out_a, white, top_edge * 0.25)
+
     return out_rgb, out_a
-
-
-def detail_for(size_px: float) -> str:
-    if size_px < 32:
-        return 'small'
-    if size_px < 64:
-        return 'medium'
-    return 'full'
 
 
 def grid(n, transform):
@@ -236,27 +207,25 @@ def grid(n, transform):
 
 
 def render_tile(n: int, margin: float) -> Image.Image:
-    """The full icon: tile, page and lens, with [margin] of transparent edge."""
-    detail = detail_for(n)
+    """Full icon: tile + cut-corner page + single luminous beam."""
+    small = n < 32
     px = 1 / n
     u, v = grid(n, lambda a, b: (a, b))
-    s_rgb, s_a = scene(u, v, px, detail, tile_margin=margin)
+    rgb_, a = render_mark(u, v, px, small=small, tile=True, tile_margin=margin)
     clip = coverage(sd_superellipse(u, v, 0.5, 0.5, 0.5 - margin), px)
-
-    def under_lens(su, sv, spx):
-        return scene(su, sv, spx, detail, tile_margin=margin)
-
-    rgb_, a = lens(u, v, px, detail, s_rgb, s_a, under_lens)
     return to_image(rgb_, a * clip)
 
 
-# Adaptive icons: 108 dp canvas, content kept inside the 66 dp safe circle.
-ADAPTIVE_SCALE = 0.70
-CONTENT_CENTRE = (0.540 + OX, 0.492 + OY)
+# Adaptive icons: 108 dp canvas, content centered inside the 66 dp safe circle.
+ADAPTIVE_SCALE = 0.68
+CONTENT_CENTRE = (0.500, 0.500)
 
 
 def adaptive_coords(cu, cv):
-    return CONTENT_CENTRE[0] + (cu - 0.5) / ADAPTIVE_SCALE, CONTENT_CENTRE[1] + (cv - 0.5) / ADAPTIVE_SCALE
+    return (
+        CONTENT_CENTRE[0] + (cu - 0.5) / ADAPTIVE_SCALE,
+        CONTENT_CENTRE[1] + (cv - 0.5) / ADAPTIVE_SCALE,
+    )
 
 
 def render_adaptive_background(n: int) -> Image.Image:
@@ -265,37 +234,21 @@ def render_adaptive_background(n: int) -> Image.Image:
 
 
 def render_adaptive_foreground(n: int) -> Image.Image:
-    detail = detail_for(n * 72 / 108)
+    small = (n * 72 / 108) < 32
     px = 1 / n / ADAPTIVE_SCALE
     u, v = grid(n, adaptive_coords)
-    s_rgb, s_a = scene(u, v, px, detail, tile=False)
-
-    def under_lens(su, sv, spx):
-        return scene(su, sv, spx, detail, full_bleed=True)
-
-    rgb_, a = lens(u, v, px, detail, s_rgb, s_a, under_lens)
+    rgb_, a = render_mark(u, v, px, small=small, tile=False)
     return to_image(rgb_, a)
 
 
 def render_monochrome(n: int) -> Image.Image:
-    """Android 13 themed icon: one colour, the shape carried by alpha alone.
-
-    The page with its notched corner, the lens ring set into it with a small
-    gap, and the magnified highlight line inside the lens.
-    """
+    """Android 13 themed icon: single SDF — cut-corner page minus light beam."""
     px = 1 / n / ADAPTIVE_SCALE
     u, v = grid(n, adaptive_coords)
-    cx, cy = LENS_CENTER
-    R = LENS_RADIUS
     page = coverage(sd_page(u, v), px)
-    gap = coverage(sd_circle(u, v, cx, cy, R + 0.030), px)
-    ring = coverage(np.abs(sd_circle(u, v, cx, cy, R - 0.010)) - 0.024, px)
-    zoom = 1.25
-    su, sv = cx + (u - cx) / zoom, cy + (v - cy) / zoom
-    x0, x1, y, _, _, _ = lines('medium')[2]
-    inside = coverage(sd_circle(u, v, cx, cy, R - 0.040), px)
-    line = coverage(sd_capsule(su, sv, x0, x1, y, 0.030), px / zoom) * coverage(sd_page(su, sv), px / zoom) * inside
-    alpha = np.maximum(np.maximum(page * (1 - gap), ring), line)
+    # Slightly wider cutout so the negative-space beam breathes cleanly in monochrome
+    beam_cut = coverage(sd_beam(u, v, half_h=BEAM_HALF_H + 0.008), px)
+    alpha = page * (1.0 - beam_cut)
     return to_image(np.ones(u.shape + (3,)), alpha)
 
 
@@ -377,14 +330,20 @@ def write_branding(preview: bool):
     for i, mask in enumerate([circle, squircle]):
         m = full.copy()
         m.putalpha(Image.fromarray(mask))
-        dark.alpha_composite(m.crop((int(c - vis) - 2, int(c - vis) - 2, int(c + vis) + 2, int(c + vis) + 2)).resize((100, 100), Image.LANCZOS), (x + i * 120, 20))
+        dark.alpha_composite(
+            m.crop((int(c - vis) - 2, int(c - vis) - 2, int(c + vis) + 2, int(c + vis) + 2)).resize((100, 100), Image.LANCZOS),
+            (x + i * 120, 20),
+        )
     mono = render_monochrome(n)
     tint = Image.new('RGBA', (n, n), (210, 227, 255, 255))
     tint.putalpha(Image.fromarray((np.array(mono)[..., 3] * (circle / 255)).astype(np.uint8)))
     base = Image.new('RGBA', (n, n), (40, 58, 96, 255))
     base.putalpha(Image.fromarray(circle))
     themed = Image.alpha_composite(base, tint)
-    dark.alpha_composite(themed.crop((int(c - vis) - 2, int(c - vis) - 2, int(c + vis) + 2, int(c + vis) + 2)).resize((100, 100), Image.LANCZOS), (x + 240, 20))
+    dark.alpha_composite(
+        themed.crop((int(c - vis) - 2, int(c - vis) - 2, int(c + vis) + 2, int(c + vis) + 2)).resize((100, 100), Image.LANCZOS),
+        (x + 240, 20),
+    )
     sheet.alpha_composite(dark, (0, 420))
     sheet.save(os.path.join(folder, 'icon-preview.png'))
 

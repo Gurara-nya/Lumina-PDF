@@ -635,6 +635,52 @@ class LiquidMotion extends ChangeNotifier {
   }
 }
 
+/// A highlight that moves between the items of a row or list (a hovered row,
+/// a pressed action). Instead of jumping to the next item it glides there,
+/// its leading edge ahead and its trailing edge behind like a drop, and it
+/// only fades once the pointer has left. Spans are in the caller's units
+/// (pixels, or items).
+class GlidingHighlight {
+  GlidingHighlight(this._motion, {double epsilon = .05})
+    : start = _motion.spring(0, spec: lead, epsilon: epsilon),
+      end = _motion.spring(0, spec: lead, epsilon: epsilon),
+      alpha = _motion.spring(0, spec: LiquidSprings.hover, epsilon: .002);
+
+  /// The edge moving ahead, and the one following it.
+  static const lead = SpringSpec(900, .86), trail = SpringSpec(380, .8);
+
+  final LiquidMotion _motion;
+  final SpringValue start, end, alpha;
+  bool _inside = false;
+
+  /// Whether a pointer is over the items (the highlight may still be fading).
+  bool get inside => _inside;
+
+  /// Moves onto [from]–[to], showing at [strength]; 0 keeps following
+  /// unseen (over an item already marked some other way). Arriving from
+  /// outside with nothing showing, it appears in place; otherwise it glides.
+  void moveTo(double from, double to, {double strength = 1}) {
+    if (!_inside && alpha.value < .02) {
+      start.jumpTo(from);
+      end.jumpTo(to);
+    } else if (from != start.target || to != end.target) {
+      final forward = from > start.target;
+      start.animateTo(from, forward ? trail : lead);
+      end.animateTo(to, forward ? lead : trail);
+    }
+    _inside = true;
+    alpha.animateTo(strength, LiquidSprings.hover);
+    _motion.kick();
+  }
+
+  /// The pointer left: fade where it is.
+  void leave() {
+    _inside = false;
+    alpha.animateTo(0, LiquidSprings.hover);
+    _motion.kick();
+  }
+}
+
 /// Rubber-band resistance past an edge: grows ever slower towards [limit].
 double rubberBand(double overshoot, double limit) {
   if (overshoot == 0 || limit <= 0) return 0;
