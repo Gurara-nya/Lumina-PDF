@@ -1,5 +1,6 @@
-import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
+import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType, ImageByteFormat, PointerDeviceKind;
 
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/services.dart';
 import 'package:lumina_pdf/design/overlays.dart';
@@ -45,6 +46,151 @@ Future<void> _advance(WidgetTester tester, int n) async {
 }
 
 void main() {
+  testWidgets('the reader More button takes over before the returning menu disappears', (tester) async {
+    final app = _App();
+    const paint = ValueKey('reader paint');
+    await tester.pumpWidget(RepaintBoundary(key: paint, child: _host(app, _tab(), TargetPlatform.windows, 1)));
+    final more = find.byTooltip('更多');
+    final source = find.descendant(of: more, matching: find.byType(MenuSource));
+    final surface = find.byKey(const ValueKey('menu morph surface'));
+    final target = tester.getRect(more);
+    Future<int> darkestInk() async {
+      final root = tester.renderObject<RenderRepaintBoundary>(find.byKey(paint));
+      final crop = Rect.fromCenter(center: root.globalToLocal(target.center), width: 16, height: 6);
+      return (await tester.runAsync(() async {
+        final image = await root.toImage();
+        try {
+          final rgba = (await image.toByteData(format: ImageByteFormat.rawRgba))!;
+          var darkest = 255;
+          for (var y = crop.top.ceil(); y < crop.bottom; y++) {
+            for (var x = crop.left.ceil(); x < crop.right; x++) {
+              final red = rgba.getUint8((y * image.width + x) * 4);
+              if (red < darkest) darkest = red;
+            }
+          }
+          return darkest;
+        } finally {
+          image.dispose();
+        }
+      }))!;
+    }
+
+    Rect outline() {
+      final shape = tester.widget<GooGlass>(surface).shape;
+      final box = tester.renderObject<RenderBox>(surface);
+      return MatrixUtils.transformRect(box.getTransformTo(null), shape.path.getBounds());
+    }
+
+    double paintedOpacity(Finder target) => tester
+        .widgetList<Opacity>(find.ancestor(of: target, matching: find.byType(Opacity)))
+        .fold(1.0, (alpha, widget) => alpha * widget.opacity);
+    double buttonOpacity() =>
+        tester.widget<Opacity>(find.descendant(of: source, matching: find.byType(Opacity)).first).opacity;
+
+    final inkAtRest = await darkestInk();
+    expect(inkAtRest, lessThan(96));
+    await tester.tap(more, kind: PointerDeviceKind.mouse);
+    await _advance(tester, 40);
+    expect(buttonOpacity(), 0);
+    await tester.tap(find.text('文档导航'), kind: PointerDeviceKind.mouse);
+    await _advance(tester, 30);
+    await tester.tapAt(const Offset(8, 560), kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    final frames = <double>[];
+    var previous = outline();
+    while (surface.evaluate().isNotEmpty && frames.length < 60) {
+      final visible = buttonOpacity();
+      frames.add(visible);
+      expect(visible + paintedOpacity(surface), closeTo(1, .001));
+      final current = outline();
+      for (final (edge, last, home) in [
+        (current.left, previous.left, target.left),
+        (current.right, previous.right, target.right),
+        (current.top, previous.top, target.top),
+        (current.bottom, previous.bottom, target.bottom),
+      ]) {
+        expect(
+          edge,
+          inInclusiveRange(last < home ? last - .15 : home - .15, last > home ? last + .15 : home + .15),
+          reason: 'every edge travels directly back to the More button',
+        );
+      }
+      if (visible > .01) {
+        expect((current.topLeft - target.topLeft).distance, lessThan(.3));
+        expect((current.bottomRight - target.bottomRight).distance, lessThan(.3));
+        expect(await darkestInk(), closeTo(inkAtRest, 8), reason: 'the dots retain their contrast during handoff');
+      }
+      previous = current;
+      await tester.pump(const Duration(milliseconds: 12));
+    }
+    expect(surface, findsNothing);
+    expect(frames.where((v) => v > 0 && v < 1).length, greaterThan(3));
+    expect(frames.last, closeTo(1, .01));
+    expect(buttonOpacity(), 1);
+    await tester.tap(more, kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 24));
+    final glyph = find.descendant(of: find.byKey(const ValueKey('menu glyph')), matching: find.byType(RawImage));
+    expect(glyph, findsOneWidget);
+    final beforeGlyph = paintedOpacity(glyph), beforeButton = buttonOpacity();
+    expect(beforeButton, inExclusiveRange(0, 1));
+    await tester.tapAt(const Offset(8, 560), kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    expect(paintedOpacity(glyph), closeTo(beforeGlyph, .001));
+    expect(buttonOpacity(), closeTo(beforeButton, .001));
+    await _advance(tester, 14);
+    expect(surface, findsNothing);
+    expect(buttonOpacity(), 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 1));
+    app.dispose();
+  });
+
+  testWidgets('narrow search reverses inside the title capsule and releases keyboard focus', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(210, 740);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final app = _App();
+    await tester.pumpWidget(_host(app, _tab(), TargetPlatform.android, 1));
+    final more = find.descendant(of: find.byTooltip('更多'), matching: find.byType(MenuSource));
+    final source = tester.state(more);
+    final capsule = find.byType(GlassSearchMorph);
+    final closed = tester.getRect(capsule);
+    final bar = tester.widget<ReaderTopBar>(find.byType(ReaderTopBar));
+
+    await tester.tap(find.byTooltip('更多'));
+    await _advance(tester, 40);
+    await tester.tap(find.text('搜索全文'));
+    await tester.pump();
+    expect(tester.getRect(capsule), closed);
+    await _advance(tester, 5);
+    final midway = tester.getRect(capsule);
+    expect(midway.width, inExclusiveRange(closed.width, tester.getSize(find.byType(ReaderTopBar)).width));
+    final input = tester.widget<TextField>(find.byType(TextField)).focusNode!;
+
+    bar.controller.setSearchActive(false);
+    await tester.pump();
+    expect(tester.getRect(capsule), midway);
+    await _advance(tester, 7);
+    expect(tester.widget<TextField>(find.byType(TextField)).focusNode, same(input));
+    expect(input.canRequestFocus, isFalse);
+    expect(input.hasFocus, isFalse);
+    bar.controller.setSearchActive(true);
+    await tester.pump();
+    await _advance(tester, 40);
+    expect(tester.widget<TextField>(find.byType(TextField)).focusNode!.hasFocus, isTrue);
+    await tester.tap(find.byTooltip('关闭 (Esc)'));
+    await _advance(tester, 45);
+    expect(tester.getRect(capsule), closed);
+    expect(tester.state(more), same(source));
+    expect(find.byType(TextField), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 1));
+    app.dispose();
+  });
+
   for (final search in [false, true]) {
     testWidgets('a connected group moves both targets and its glass, search=$search', (tester) async {
       final taps = <int>[];
@@ -148,9 +294,7 @@ void main() {
       }
       tester.view.physicalSize = const Size(320, 740);
       await tester.pump();
-      await tester.tap(
-        find.descendant(of: find.byType(GlassSearchMorph), matching: find.byIcon(Icons.search_rounded)).first,
-      );
+      await tester.tap(find.byTooltip('搜索 (Ctrl+F)'));
       await _advance(tester, 45);
       expect(find.byType(TextField), findsOneWidget);
       final controls = tester.widget<ReaderSearchControls>(find.byType(ReaderSearchControls));

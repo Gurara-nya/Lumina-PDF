@@ -226,6 +226,23 @@ enum GlassShadow {
   lens,
 }
 
+/// Resting optical style of a control that shares a glass surface with a menu.
+typedef GlassMaterial = ({GlassVariant variant, GlassShadow shadow, Color? tint});
+typedef _ShadowPaint = ({double alpha, double blur, double dy});
+
+extension on GlassShadow {
+  _ShadowPaint resolve(bool dark, double opacity) {
+    final (alpha, blur, dy) = switch (this) {
+      GlassShadow.none => (0.0, 0.0, 0.0),
+      GlassShadow.dock => (dark ? 0.30 : 0.07, 16.0, 6.0),
+      GlassShadow.button => (dark ? 0.34 : 0.11, 12.0, 4.0),
+      GlassShadow.menu => (dark ? 0.18 : 0.12, 29.0, 8.0),
+      GlassShadow.lens => (dark ? 0.36 : 0.16, 14.0, 8.0),
+    };
+    return (alpha: alpha * opacity.clamp(0.0, 1.0), blur: blur, dy: dy);
+  }
+}
+
 /// The Liquid Glass material: translucent, refractive, with an added-light
 /// rim and continuous (superellipse) corners.
 ///
@@ -335,6 +352,8 @@ class GooGlass extends StatefulWidget {
     this.captureBounds,
     this.child,
     this.variant = GlassVariant.regular,
+    this.blendTo,
+    this.materialProgress = 0,
     this.tint,
     this.tintOpacity,
     this.shadow = GlassShadow.button,
@@ -354,6 +373,9 @@ class GooGlass extends StatefulWidget {
   final Rect? captureBounds;
   final Widget? child;
   final GlassVariant variant;
+  /// Interpolates this pane's tint, frost, lens and shadow on its existing outline.
+  final GlassMaterial? blendTo;
+  final double materialProgress;
   final Color? tint;
   final double? tintOpacity;
   final GlassShadow shadow;
@@ -384,6 +406,8 @@ class _GooGlassState extends State<GooGlass> {
         glowGlobal: null,
         pressGlow: 0,
         variant: widget.variant,
+        blendTo: widget.blendTo,
+        materialProgress: widget.materialProgress,
         tint: widget.tint,
         tintOpacity: widget.tintOpacity,
         shadow: widget.shadow,
@@ -513,7 +537,6 @@ class _GlassConfig {
     required this.radius,
     required this.superellipse,
     required this.shadow,
-    required this.shadowOpacity,
     required this.sigma,
     required this.saturation,
     required this.refraction,
@@ -539,6 +562,8 @@ class _GlassConfig {
     required Offset? glowGlobal,
     required double pressGlow,
     required GlassVariant variant,
+    GlassMaterial? blendTo,
+    double materialProgress = 0,
     required Color? tint,
     required double? tintOpacity,
     BlendMode tintBlendMode = BlendMode.srcOver,
@@ -557,32 +582,52 @@ class _GlassConfig {
   }) {
     final glass = GlassTheme.of(context);
     final dark = glass.isDark;
-    var opacity = tintOpacity ?? glass.tintOpacity * variant.tintFor(dark);
-    if (tint != null && tintOpacity == null) opacity = dark ? 0.86 : 0.8;
-    final opaque = tint != null
-        ? Color.alphaBlend(tint.withValues(alpha: dark ? 0.30 : 0.16), glass.opaqueColor)
+    Color tintFor(GlassVariant v, Color? color, double? alpha) {
+      final opacity = alpha ?? (color == null ? glass.tintOpacity * v.tintFor(dark) : (dark ? .86 : .8));
+      return (color ?? glass.tint).withValues(alpha: opacity.clamp(0.0, 1.0));
+    }
+
+    Color fillFor(Color? color) => color != null
+        ? Color.alphaBlend(color.withValues(alpha: dark ? 0.30 : 0.16), glass.opaqueColor)
         : glass.opaqueColor;
+    var overlay = tintFor(variant, tint, tintOpacity), opaque = fillFor(tint);
+    var blur = variant.blur, bend = variant.lens;
+    var saturation = variant == GlassVariant.selectionLens ? 1.0 : glass.saturation;
+    var tone = tint != null && tintOpacity == null ? 0.0 : variant.legibility(dark);
+    var shade = shadow.resolve(dark, shadowOpacity);
+    if (blendTo != null && materialProgress > 0) {
+      final t = materialProgress.clamp(0.0, 1.0);
+      double mix(double a, double b) => ui.lerpDouble(a, b, t)!;
+      final v = blendTo.variant, color = blendTo.tint;
+      overlay = Color.lerp(overlay, tintFor(v, color, null), t)!;
+      opaque = Color.lerp(opaque, fillFor(color), t)!;
+      blur = mix(blur, v.blur);
+      bend = mix(bend, v.lens);
+      tone = mix(tone, color == null ? v.legibility(dark) : 0);
+      saturation = mix(saturation, v == GlassVariant.selectionLens ? 1 : glass.saturation);
+      final end = blendTo.shadow.resolve(dark, 1);
+      shade = (alpha: mix(shade.alpha, end.alpha), blur: mix(shade.blur, end.blur), dy: mix(shade.dy, end.dy));
+    }
     return _GlassConfig(
       enabled: glass.enabled,
       dark: dark,
       opaqueFill: opaque,
-      tint: (tint ?? glass.tint).withValues(alpha: opacity.clamp(0.0, 1.0)),
+      tint: overlay,
       tintBlendMode: tintBlendMode,
       outlineColor: outlineColor,
       outlineWidth: outlineWidth,
       radius: radius,
       superellipse: superellipse,
-      shadow: shadow,
-      shadowOpacity: shadowOpacity.clamp(0.0, 1.0),
-      sigma: glass.blurSigma * variant.blur,
-      saturation: variant == GlassVariant.selectionLens ? 1 : glass.saturation,
+      shadow: shade,
+      sigma: glass.blurSigma * blur,
+      saturation: saturation,
       refraction: glass.refraction && LiquidGlassEngine.refractionAvailable && !kLiquidGlassNoRefraction,
-      lens: lens * variant.lens,
+      lens: lens * bend,
       rim: rim,
       brightness: brightness,
       magnify: magnify,
       lensBrightness: lensBrightness,
-      legibility: tint != null && tintOpacity == null ? 0 : variant.legibility(dark) * glass.legibility,
+      legibility: tone * glass.legibility,
       glowAt: glowAt,
       glow: (glowAt != null ? glow : math.max(glow, pressGlow)).clamp(0.0, 1.0),
       dpr: MediaQuery.devicePixelRatioOf(context),
@@ -601,8 +646,7 @@ class _GlassConfig {
   final double outlineWidth;
   final double radius;
   final bool superellipse;
-  final GlassShadow shadow;
-  final double shadowOpacity;
+  final _ShadowPaint shadow;
   final double sigma;
   final double saturation;
   final bool refraction;
@@ -639,7 +683,6 @@ class _GlassConfig {
       other.radius == radius &&
       other.superellipse == superellipse &&
       other.shadow == shadow &&
-      other.shadowOpacity == shadowOpacity &&
       other.sigma == sigma &&
       other.saturation == saturation &&
       other.refraction == refraction &&
@@ -659,7 +702,7 @@ class _GlassConfig {
   @override
   int get hashCode => Object.hashAll([
     enabled, dark, opaqueFill, tint, tintBlendMode, outlineColor, outlineWidth, radius, superellipse, shadow,
-    shadowOpacity, sigma, saturation, refraction, lens, rim, brightness, magnify, lensBrightness, legibility, glowAt,
+    sigma, saturation, refraction, lens, rim, brightness, magnify, lensBrightness, legibility, glowAt,
     glow, dpr, clipChild, pull, glowGlobal,
   ]);
 }
@@ -907,7 +950,7 @@ class _RenderLiquidGlass extends RenderProxyBox {
     }
 
     void foreground(PaintingContext context, Offset offset) {
-      if (c.shadow != GlassShadow.none && c.shadowOpacity > 0.001) {
+      if (c.shadow.alpha > .002) {
         _paintShadow(context.canvas, offset, path, bounds);
       }
       clipped(context, offset, (context, at) => body(context, at, c.enabled ? c.tint : c.opaqueFill, opaque: !c.enabled));
@@ -1045,16 +1088,7 @@ class _RenderLiquidGlass extends RenderProxyBox {
   // ---- painting -------------------------------------------------------------
 
   void _paintShadow(Canvas canvas, Offset offset, Path path, Rect bounds) {
-    final c = _config;
-    final (alpha, blur, dy) = switch (c.shadow) {
-      GlassShadow.none => (0.0, 0.0, 0.0),
-      GlassShadow.dock => (c.dark ? 0.30 : 0.07, 16.0, 6.0),
-      GlassShadow.button => (c.dark ? 0.34 : 0.11, 12.0, 4.0),
-      GlassShadow.menu => (c.dark ? 0.18 : 0.12, 29.0, 8.0),
-      GlassShadow.lens => (c.dark ? 0.36 : 0.16, 14.0, 8.0),
-    };
-    final a = alpha * c.shadowOpacity;
-    if (a <= 0.002) return;
+    final (:alpha, :blur, :dy) = _config.shadow;
     canvas.save();
     canvas.translate(offset.dx, offset.dy);
     // Shadows only outside the glass so they never muddy the body.
@@ -1067,7 +1101,7 @@ class _RenderLiquidGlass extends RenderProxyBox {
     _drawShape(
       canvas,
       Paint()
-        ..color = Colors.black.withValues(alpha: a)
+        ..color = Colors.black.withValues(alpha: alpha)
         ..maskFilter = MaskFilter.blur(BlurStyle.normal, blur / 2),
       path,
     );

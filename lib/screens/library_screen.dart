@@ -132,7 +132,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   Future<void> _docMenu(BuildContext anchor, RecentDocument doc, [GlassMenuDrag? drag]) async {
     final anchorRect = globalRectOf(anchor);
-    final missing = !doc.isSample && !File(doc.path).existsSync();
+    // Asked off the UI thread, and not waited on for long: a file on a
+    // sleeping network drive can take seconds to answer (it is then offered
+    // as present).
+    final missing = !doc.isSample &&
+        !await File(doc.path).exists().timeout(const Duration(milliseconds: 150), onTimeout: () => true);
+    if (!anchor.mounted) return;
     final v = await showGlassMenu<String>(
       context: anchor,
       anchor: anchorRect,
@@ -164,7 +169,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
             context: context,
             title: '重命名',
             message: '只修改书架中显示的名称，不会改动文件。',
-            content: TextField(controller: ctrl, autofocus: true),
+            content: TextField(
+              controller: ctrl,
+              autofocus: true,
+              onSubmitted: (_) => Navigator.of(context, rootNavigator: true).pop(true),
+            ),
             actions: const [AlertAction('取消', false), AlertAction('保存', true, preferred: true)],
           );
           if (ok == true) await app.renameRecent(doc.path, ctrl.text);
@@ -524,20 +533,40 @@ class _Cover extends StatelessWidget {
       borderRadius: Corners.all(radius),
       child: ColoredBox(
         color: Colors.white,
-        child: FutureBuilder<File?>(
-          future: app.thumbnails.cover(doc.path, page: 1, width: width * 2),
-          builder: (context, snap) {
-            final file = snap.data;
-            return AnimatedSwitcher(
-              duration: Motion.medium,
-              child: file == null
-                  ? Container(
-                      key: const ValueKey('placeholder'),
-                      color: context.colors.inset,
-                      alignment: Alignment.center,
-                      child: Icon(doc.isSample ? Icons.auto_awesome_rounded : Icons.picture_as_pdf_rounded, color: context.scheme.onSurfaceVariant.withValues(alpha: 0.6)),
-                    )
-                  : Image.file(file, key: ValueKey(file.path), fit: BoxFit.cover, alignment: Alignment.topCenter, width: double.infinity, height: double.infinity),
+        child: LayoutBuilder(
+          builder: (context, limits) {
+            // Decoded at the size it is shown, not the rendered PNG's.
+            final shown = limits.maxWidth.isFinite ? limits.maxWidth : width;
+            final decode = (shown * MediaQuery.devicePixelRatioOf(context)).ceil().clamp(1, (width * 2).round());
+            final known = app.thumbnails.peek(doc.path, page: 1, width: width * 2);
+            return FutureBuilder<File?>(
+              // A cover already made shows at once (no fade from the
+              // placeholder as cards scroll back into view).
+              initialData: known,
+              future: app.thumbnails.cover(doc.path, page: 1, width: width * 2),
+              builder: (context, snap) {
+                final file = snap.data;
+                return AnimatedSwitcher(
+                  duration: Motion.medium,
+                  child: file == null
+                      ? Container(
+                          key: const ValueKey('placeholder'),
+                          color: context.colors.inset,
+                          alignment: Alignment.center,
+                          child: Icon(doc.isSample ? Icons.auto_awesome_rounded : Icons.picture_as_pdf_rounded, color: context.scheme.onSurfaceVariant.withValues(alpha: 0.6)),
+                        )
+                      : Image.file(
+                          file,
+                          key: ValueKey(file.path),
+                          fit: BoxFit.cover,
+                          alignment: Alignment.topCenter,
+                          width: double.infinity,
+                          height: double.infinity,
+                          cacheWidth: decode,
+                          gaplessPlayback: true,
+                        ),
+                );
+              },
             );
           },
         ),

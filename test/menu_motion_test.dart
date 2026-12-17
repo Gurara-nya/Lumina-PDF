@@ -37,6 +37,26 @@ const _entries = [
 ];
 
 void main() {
+  testWidgets('dismissing a partly open menu preserves the frame at reversal', (tester) async {
+    final host = await _host(tester);
+    showGlassMenu<String>(context: host, anchor: const Rect.fromLTWH(40, 40, 44, 44), entries: _entries);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 28));
+    final rect = _glassRect(tester, _surface);
+    double shadow() => tester.widget<GooGlass>(_surface).shadowOpacity;
+    double opacity() =>
+        tester.widget<Opacity>(find.ancestor(of: _surface, matching: find.byType(Opacity)).first).opacity;
+    final beforeShadow = shadow(), beforeOpacity = opacity();
+    expect(beforeShadow, inExclusiveRange(0, 1));
+    Navigator.of(host).pop();
+    await tester.pump();
+    expect(_glassRect(tester, _surface), rect);
+    expect(shadow(), closeTo(beforeShadow, .001));
+    expect(opacity(), closeTo(beforeOpacity, .001));
+    await tester.pumpAndSettle();
+    expect(_surface, findsNothing);
+  });
+
   testWidgets('a menu beside a plain anchor grows out of it like a drop and settles', (tester) async {
     final host = await _host(tester);
     const anchor = Rect.fromLTWH(40, 40, 44, 44);

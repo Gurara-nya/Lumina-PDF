@@ -746,7 +746,11 @@ class _BookmarkList extends StatelessWidget {
       final ok = await showAppAlert<bool>(
         context: context,
         title: '重命名书签',
-        content: TextField(controller: ctrl, autofocus: true),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          onSubmitted: (_) => Navigator.of(context, rootNavigator: true).pop(true),
+        ),
         actions: const [AlertAction('取消', false), AlertAction('保存', true, preferred: true)],
       );
       if (ok == true) widget.controller.renameBookmark(b.id, ctrl.text);

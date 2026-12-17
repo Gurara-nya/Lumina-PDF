@@ -69,8 +69,8 @@ Rect globalRectOf(BuildContext context) => glassActionAnchor(context)?.call() ??
 /// the control hides, a drop of glass shaped like it (carrying its glyph)
 /// melts into a platter that swells out of its centre over its place, and on
 /// closing the platter flows back into the drop, which becomes the control
-/// again. Any other anchor (a card, a row, a point) opens the menu beside it,
-/// growing from the nearest point.
+/// again. A long press on a card or row opens beside the contact point.
+/// Other context menus grow from the nearest edge of their anchor.
 Future<T?> showGlassMenu<T>({
   required BuildContext context,
   required Rect anchor,
@@ -96,6 +96,10 @@ Future<T?> showGlassMenu<T>({
       anchor.shortestSide <= 72 &&
       anchor.longestSide <= 220 &&
       sourceRect.inflate(6).contains(anchor.center);
+  final touch = drag?.origin;
+  final contact = !morph && touch != null && anchor.contains(touch)
+      ? Alignment(2 * (touch.dx - anchor.left) / anchor.width - 1, 2 * (touch.dy - anchor.top) / anchor.height - 1)
+      : null;
   final menu = _MenuSpec<T>(
     anchor,
     anchorRadius,
@@ -106,6 +110,7 @@ Future<T?> showGlassMenu<T>({
     GlassTheme.of(context),
     Motion.reduced(context),
     morph ? source.begin(anchor: tracks ? candidate : null) : null,
+    contact,
   );
   final navigator = Navigator.of(context, rootNavigator: true);
   if (drag == null) return navigator.push<T>(_GlassMenuRoute(menu));
@@ -123,6 +128,7 @@ class _MenuSpec<T> {
     this.glass,
     this.reduced,
     this.origin,
+    this.contact,
   );
   final Rect anchor;
   final double? anchorRadius;
@@ -135,32 +141,37 @@ class _MenuSpec<T> {
 
   /// The control this menu turns out of, when it does.
   final MenuOrigin? origin;
+  final Alignment? contact;
+
+  Rect placementAnchor(Rect trigger) {
+    final point = contact?.withinRect(trigger);
+    return point == null ? trigger : Rect.fromLTWH(point.dx, point.dy, 0, 0);
+  }
+
   bool get morph => origin != null;
   Duration get opening => reduced ? Duration.zero : _openDuration;
-  Duration get closing => reduced ? Duration.zero : _closeDuration;
+  Duration get closing => reduced ? Duration.zero : MenuReturnMotion.duration;
 }
 
 /// The opening springs settle within this time; the menu takes input from
 /// its first frame.
 const _openDuration = Duration(milliseconds: 450);
 
-/// Closing always takes this long, even from a half-open menu.
-const _closeDuration = Duration(milliseconds: 500);
-
-/// A reversing controller shortens the way back in proportion to how far it
-/// had opened. Stretches it so the return always takes its full time.
-void _fullReturn(AnimationController controller, Duration closing) {
+/// Flutter multiplies reverseDuration by the remaining fraction. A square
+/// root gives an interrupted spring enough time to settle over its shorter trip.
+void _timeReturn(AnimationController controller, Duration closing) {
   if (controller.value > 0 && closing > Duration.zero) {
-    controller.reverseDuration = closing * (1 / math.max(controller.value, 1e-3));
+    controller.reverseDuration = closing * (1 / math.sqrt(controller.value));
   }
 }
 
 class _GlassMenuRoute<T> extends PopupRoute<T> {
-  _GlassMenuRoute(this.menu, {this.start = 0, this.branch});
+  _GlassMenuRoute(this.menu, {this.start = 0, this.branch, GlobalKey<_MenuSurfaceState<T>>? surface})
+    : _surface = surface ?? GlobalKey<_MenuSurfaceState<T>>();
   final _MenuSpec<T> menu;
   final double start;
   final MenuBranch<T>? branch;
-  final _surface = GlobalKey<_MenuSurfaceState<T>>();
+  final GlobalKey<_MenuSurfaceState<T>> _surface;
   @override
   Widget buildModalBarrier() => ModalBarrier(
     color: Colors.transparent,
@@ -183,12 +194,16 @@ class _GlassMenuRoute<T> extends PopupRoute<T> {
   @override
   Duration get reverseTransitionDuration => menu.closing;
   @override
-  AnimationController createAnimationController() => super.createAnimationController()..value = start;
+  AnimationController createAnimationController() {
+    final motion = super.createAnimationController()..value = start;
+    menu.origin?.follow(motion);
+    return motion;
+  }
 
   @override
   bool didPop(T? result) {
     final c = controller;
-    if (c != null) _fullReturn(c, menu.closing);
+    if (c != null) _timeReturn(c, menu.closing);
     return super.didPop(result);
   }
 
@@ -220,11 +235,15 @@ Future<T?> _showHeldMenu<T>(
   final result = Completer<T?>();
   final key = GlobalKey<_MenuSurfaceState<T>>();
   final motion = AnimationController(vsync: navigator, duration: menu.opening, reverseDuration: menu.closing);
+  menu.origin?.follow(motion);
   late final OverlayEntry entry;
   LocalHistoryEntry? history;
   var closing = false;
   var handedOff = false;
-  void remove() {
+  var removed = false;
+  void remove({bool unmounting = false}) {
+    if (removed) return;
+    removed = true;
     drag.detach();
     history?.remove();
     history = null;
@@ -232,7 +251,13 @@ Future<T?> _showHeldMenu<T>(
     entry.dispose();
     motion.dispose();
     // A menu handed to a route keeps its control hidden until that route goes.
-    if (!handedOff) menu.origin?.end();
+    if (!handedOff) {
+      if (unmounting) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => menu.origin?.end());
+      } else {
+        menu.origin?.end();
+      }
+    }
   }
 
   void finish(T? value) {
@@ -240,14 +265,16 @@ Future<T?> _showHeldMenu<T>(
     closing = true;
     drag.detach();
     result.complete(value);
-    _fullReturn(motion, menu.closing);
+    _timeReturn(motion, menu.closing);
     motion.reverse().whenCompleteOrCancel(remove);
   }
 
   void keep() {
     if (closing) return;
     closing = true;
-    final route = _GlassMenuRoute(menu, start: motion.value, branch: key.currentState?._branch);
+    // Move the same painted surface into the modal route, including its
+    // spring velocities, expanded rows and scroll position.
+    final route = _GlassMenuRoute(menu, start: motion.value, branch: key.currentState?._branch, surface: key);
     handedOff = navigator.mounted && (owner == null || owner.isCurrent);
     remove();
     result.complete(handedOff ? navigator.push<T>(route) : null);
@@ -257,7 +284,19 @@ Future<T?> _showHeldMenu<T>(
     builder: (context) => Stack(
       children: [
         ModalBarrier(color: Colors.transparent, onDismiss: () => finish(null), semanticsLabel: '关闭菜单'),
-        _MenuSurface<T>(key: key, menu: menu, animation: motion, held: true, onPick: finish),
+        _MenuSurface<T>(
+          key: key,
+          menu: menu,
+          animation: motion,
+          held: true,
+          onPick: finish,
+          onHeldDispose: () {
+            if (removed) return;
+            closing = true;
+            if (!result.isCompleted) result.complete(null);
+            remove(unmounting: true);
+          },
+        ),
       ],
     ),
   );
@@ -299,12 +338,14 @@ class _MenuSurface<T> extends StatefulWidget {
     required this.onPick,
     this.held = false,
     this.initialBranch,
+    this.onHeldDispose,
   });
   final _MenuSpec<T> menu;
   final Animation<double> animation;
   final ValueChanged<T> onPick;
   final bool held;
   final MenuBranch<T>? initialBranch;
+  final VoidCallback? onHeldDispose;
   @override
   State<_MenuSurface<T>> createState() => _MenuSurfaceState<T>();
 }
@@ -318,8 +359,6 @@ class _Platter {
   final double scale, aspect, round;
 
   static const radius = 22.0;
-
-  _Platter shift(Offset by) => _Platter(center + by, scale, aspect, round);
 
   Rect rect(Size card) => Rect.fromCenter(
     center: center,
@@ -335,8 +374,22 @@ class _Platter {
   }
 }
 
-/// The trigger's drop: where it is and its size as a share of the trigger.
-typedef _Drop = ({Offset center, double share});
+/// Last painted pose in screen coordinates, including any finger deformation.
+/// The return can start while the menu is still growing or opening a submenu.
+typedef _MenuFrame = ({
+  GlassPill body,
+  GlassPill? drop,
+  Rect? carrier,
+  double neck,
+  Size layout,
+  Offset pull,
+  double content,
+  double blur,
+  double glyph,
+  double surface,
+  double shadow,
+  double buttonMaterial,
+});
 
 class _MenuSurfaceState<T> extends State<_MenuSurface<T>> with SingleTickerProviderStateMixin {
   final _body = GlobalKey<_MenuBodyState<T>>();
@@ -345,11 +398,9 @@ class _MenuSurfaceState<T> extends State<_MenuSurface<T>> with SingleTickerProvi
 
   /// The glass as last drawn (global), with and without touch deformation.
   Rect? _lastRect, _restRect;
+  Rect? _lastAnchor;
 
-  /// The last frame's motion state (global), from which closing starts.
-  _Platter? _lastPlatter, _closeFrom;
-  _Drop? _lastDrop, _dropFrom;
-  double _lastContent = 0, _contentFrom = 1;
+  _MenuFrame? _lastOpenFrame;
   double? _closeRaw;
 
   // A finger on the menu: the glass swells, lights up under the finger, and
@@ -360,7 +411,7 @@ class _MenuSurfaceState<T> extends State<_MenuSurface<T>> with SingleTickerProvi
   late final SpringValue _pullX = _touch.spring(0, spec: LiquidSprings.follow, epsilon: .01);
   late final SpringValue _pullY = _touch.spring(0, spec: LiquidSprings.follow, epsilon: .01);
   late final SpringValue _glow = _touch.spring(0, spec: LiquidSprings.glowIn);
-  late final Listenable _motion = Listenable.merge([widget.animation, _touch]);
+  late Listenable _motion = Listenable.merge([widget.animation, _touch]);
   static final _release = SpringSpec.duration(420, bounce: .34);
   Offset? _finger;
   bool _pressed = false, _engaged = false;
@@ -378,7 +429,6 @@ class _MenuSurfaceState<T> extends State<_MenuSurface<T>> with SingleTickerProvi
   static final _square = _unit(324, .66);
   static final _drop = _unit(165, .8);
   static double get _openSeconds => _openDuration.inMicroseconds / 1e6;
-  static double get _closeSeconds => _closeDuration.inMicroseconds / 1e6;
 
   /// The platter starts at this share of the trigger; the drop shrinks to that.
   static const _seedShare = .41, _dropShare = .25;
@@ -392,9 +442,6 @@ class _MenuSurfaceState<T> extends State<_MenuSurface<T>> with SingleTickerProvi
     final x = t / peak;
     return (math.pow(x, sharpness) * math.exp(sharpness * (1 - x))).toDouble();
   }
-
-  /// A spring's progress at [t], scaled to arrive exactly at [end].
-  static double _arrive(SpringSimulation s, double t, double end) => s.x(t) / s.x(end);
 
   double _seedSize(Rect anchor) => widget.menu.morph ? anchor.shortestSide * _seedShare : 22;
 
@@ -411,22 +458,6 @@ class _MenuSurfaceState<T> extends State<_MenuSurface<T>> with SingleTickerProvi
     final throw_ = dy.sign * (math.min(1.0, dist / 30) * 23 + .124 * dist) * _pulse(t, .098, 3.3);
     final round = t < .07 ? 1.0 : 1 - _square.x(t - .07);
     return _Platter(Offset.lerp(from, card.center, p)! + Offset(0, throw_), s0 + (1 - s0) * p, p, round);
-  }
-
-  _Platter _closing(double t, _Platter from, Offset to, Rect card, double seed) {
-    final q = _arrive(_grow, t, _closeSeconds);
-    final s0 = (seed / card.width).clamp(.01, 1.0);
-    final dy = to.dy - from.center.dy;
-    final dist = (to - from.center).distance;
-    // Gathers itself (a small push away), then is pulled in a little past
-    // its place, where the control's drop is regrowing.
-    final bob = dy.sign * (-math.min(.15 * dist, 14) * _pulse(t, .072, 2.4) + math.min(.12 * dist, 10) * _pulse(t, .176, 4.9));
-    return _Platter(
-      Offset.lerp(from.center, to, q)! + Offset(0, bob),
-      from.scale + (s0 - from.scale) * q,
-      from.aspect * (1 - q),
-      from.round + (1 - from.round) * q,
-    );
   }
 
   void _registerBack() {
@@ -448,12 +479,8 @@ class _MenuSurfaceState<T> extends State<_MenuSurface<T>> with SingleTickerProvi
   void _animationStatus(AnimationStatus status) {
     if (status == AnimationStatus.reverse) {
       _closeRaw = widget.animation.value;
-      _closeFrom = _lastPlatter;
-      _dropFrom = _lastDrop;
-      _contentFrom = _lastContent;
     } else if (status == AnimationStatus.forward) {
       _closeRaw = null;
-      _closeFrom = null;
     } else if (status == AnimationStatus.dismissed) {
       // The drop is the control again: show the real one in its place.
       widget.menu.origin?.end();
@@ -469,6 +496,7 @@ class _MenuSurfaceState<T> extends State<_MenuSurface<T>> with SingleTickerProvi
   void dispose() {
     widget.animation.removeStatusListener(_animationStatus);
     _touch.dispose();
+    widget.onHeldDispose?.call();
     super.dispose();
   }
 
@@ -480,6 +508,24 @@ class _MenuSurfaceState<T> extends State<_MenuSurface<T>> with SingleTickerProvi
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _registerBack();
       });
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _MenuSurface<T> oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.animation != oldWidget.animation) {
+      oldWidget.animation.removeStatusListener(_animationStatus);
+      widget.animation.addStatusListener(_animationStatus);
+      _motion = Listenable.merge([widget.animation, _touch]);
+    }
+    if (oldWidget.held && !widget.held) {
+      _onFinger(null);
+      if (_branch != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _registerBack();
+        });
+      }
     }
   }
 
@@ -550,12 +596,12 @@ class _MenuSurfaceState<T> extends State<_MenuSurface<T>> with SingleTickerProvi
   Widget build(BuildContext context) {
     final menu = widget.menu;
     final page = FoldOverlay(
-      anchor: menu.returnAnchor?.call()?.center ?? menu.anchor.center,
-      builder: (context, region) => _page(context, widget.animation, menu.anchor.shift(-region.topLeft), region.topLeft),
+      anchor: menu.placementAnchor(menu.returnAnchor?.call() ?? _lastAnchor ?? menu.anchor).center,
+      builder: (context, region) =>
+          _page(context, widget.animation, menu.placementAnchor(menu.anchor).shift(-region.topLeft), region.topLeft),
     );
     final origin = menu.origin;
-    // A control turning into its menu hides once its glyph is captured; the
-    // menu draws from that frame on, so the two never show at once.
+    // Keep the live control painted until its glyph is available to the menu.
     if (origin == null) return page;
     return ValueListenableBuilder<bool>(
       valueListenable: origin.ready,
@@ -620,7 +666,7 @@ class _MenuSurfaceState<T> extends State<_MenuSurface<T>> with SingleTickerProvi
             data: menu.glass,
             child: AnimatedBuilder(
               animation: _motion,
-              builder: (context, child) => _frame(context, child!, animation.value, anchor, card, paneOrigin, dark),
+              builder: (_, child) => _frame(child!, animation.value, anchor, card, paneOrigin, dark),
               child: child,
             ),
           ),
@@ -641,143 +687,209 @@ class _MenuSurfaceState<T> extends State<_MenuSurface<T>> with SingleTickerProvi
     );
   }
 
-  Widget _frame(BuildContext context, Widget body, double raw, Rect anchor, Rect card, Offset paneOrigin, bool dark) {
+  _MenuFrame _openingFrame(double raw, Rect live, Rect card, double coverage) {
     final menu = widget.menu;
-    final morph = menu.morph;
-    // The control as it is now (it keeps settling from its press while hidden).
-    final live = menu.returnAnchor?.call()?.shift(-paneOrigin) ?? anchor;
-    final closeRaw = _closeRaw, closeFrom = _closeFrom;
-    final closing = widget.animation.status == AnimationStatus.reverse && closeRaw != null && closeFrom != null;
-    late final _Platter platter;
-    Rect? drop;
-    late final double content, contentBlur, glyph, glyphBlur, surface, shadow;
-    if (closing) {
-      // How far the closing has run, whatever its duration.
-      final u = closeRaw <= 0 ? 1.0 : (1 - widget.animation.value / closeRaw).clamp(0.0, 1.0);
-      final t = u * _closeSeconds;
-      final to = morph ? live.center : _seed(live, card);
-      platter = _closing(t, closeFrom.shift(-paneOrigin), to, card, _seedSize(live));
-      if (morph) {
-        // The control's drop regrows in its own place (inside the menu, which
-        // covers it) and the platter flows back into it; a drop caught on its
-        // way out returns there first.
-        final from = _dropFrom;
-        final start = from == null ? live.center : from.center - paneOrigin;
-        final share0 = from?.share ?? _dropShare;
-        final d = _arrive(_drop, t, _closeSeconds);
-        final home = _arrive(_grow, t, _closeSeconds).clamp(0.0, 1.0);
-        final share = share0 + (1 - share0) * d;
-        drop = Rect.fromCenter(center: Offset.lerp(start, live.center, home)!, width: live.width * share, height: live.height * share);
-      }
-      content = _contentFrom * (1 - Curves.easeOut.transform((t / .1).clamp(0.0, 1.0)));
-      contentBlur = 4 * (1 - content);
-      glyph = .2 + .8 * Curves.ease.transform((t / .47).clamp(0.0, 1.0));
-      glyphBlur = 4 * (1 - glyph);
-      surface = morph ? 1 : ((1 - u) / .3).clamp(0.0, 1.0);
-      shadow = 1 - _arrive(_grow, t, _closeSeconds).clamp(0.0, 1.0);
-    } else {
-      final t = raw * _openSeconds;
-      // Once open, exactly in place (the springs' last fractions of a pixel
-      // would otherwise remain).
-      final open = raw >= 1;
-      final from = morph ? live.center : _seed(live, card);
-      platter = open ? _Platter(card.center, 1, 1, 0) : _opening(t, card, from, _seedSize(live));
-      if (morph && !open) {
-        final d = _drop.x(t);
-        final share = 1 - (1 - _dropShare) * d;
-        drop = Rect.fromCenter(center: Offset.lerp(live.center, card.center, d)!, width: live.width * share, height: live.height * share);
-      }
-      final settled = open ? 1.0 : _grow.x(t).clamp(0.0, 1.0);
-      content = settled;
-      contentBlur = open ? 0 : math.sqrt(math.pow(4 * (1 - settled), 2) + math.pow(1.9 * _pulse(t, .069, 2.1), 2));
-      final gone = (settled / .25).clamp(0.0, 1.0);
-      glyph = 1 - gone;
-      glyphBlur = 4 * gone;
-      surface = morph || open ? 1 : (t / .04).clamp(0.0, 1.0);
-      shadow = settled;
-    }
-    _lastPlatter = platter.shift(paneOrigin);
-    _lastDrop = drop == null ? null : (center: drop.center + paneOrigin, share: drop.width / math.max(1.0, live.width));
-    _lastContent = content;
-
+    final t = raw * _openSeconds;
+    final open = raw >= 1;
+    final from = menu.morph ? live.center : _seed(live, card);
+    final platter = open ? _Platter(card.center, 1, 1, 0) : _opening(t, card, from, _seedSize(live));
     final rest = platter.rect(card.size);
-    _restRect = rest.shift(paneOrigin);
-    // Touch deformation on top of the motion.
-    final swell = _swell.value.clamp(0.0, 1.3);
-    final grow = 1 + .035 * swell;
+    _restRect = rest;
+    final grow = 1 + .035 * _swell.value.clamp(0.0, 1.3);
     final pull = Offset(_pullX.value, _pullY.value);
-    final drawn = stretchRect(Rect.fromCenter(center: rest.center, width: rest.width * grow, height: rest.height * grow), pull);
-    final radius = platter.cornerRadius(card.size) * grow;
-    _lastRect = drawn.shift(paneOrigin);
+    final body = GlassPill(
+      stretchRect(Rect.fromCenter(center: rest.center, width: rest.width * grow, height: rest.height * grow), pull),
+      platter.cornerRadius(card.size) * grow,
+    );
+    final content = open ? 1.0 : _grow.x(t).clamp(0.0, 1.0);
+    final glyph = 1 - (content / .25).clamp(0.0, 1.0);
+    final neck = _neck * coverage * (1 - const Interval(.85, 1).transform(content));
+    Rect? carrier;
+    GlassPill? drop;
+    if (menu.morph && !open) {
+      final d = _drop.x(t);
+      final share = 1 - (1 - _dropShare) * d;
+      carrier = Rect.fromCenter(
+        center: Offset.lerp(live.center, card.center, d * coverage)!,
+        width: live.width * share,
+        height: live.height * share,
+      );
+      final inner = body.rect.deflate(neck);
+      if (!(inner.contains(carrier.topLeft) && inner.contains(carrier.bottomRight))) {
+        drop = GlassPill(carrier, math.min(carrier.shortestSide / 2, (menu.anchorRadius ?? double.infinity) * share));
+      }
+    }
+    return (
+      body: body,
+      drop: drop,
+      carrier: glyph > 0 ? carrier : null,
+      neck: neck,
+      layout: card.size,
+      pull: pull,
+      content: content,
+      blur: open ? 0 : math.sqrt(math.pow(4 * (1 - content), 2) + math.pow(1.9 * _pulse(t, .069, 2.1), 2)),
+      glyph: glyph,
+      surface: menu.morph || open ? 1 : (t / .04).clamp(0.0, 1.0),
+      shadow: content,
+      buttonMaterial: menu.morph ? 1 - content : 0,
+    );
+  }
 
-    // The drop melts into the platter until it is deep inside it.
-    final pills = [GlassPill(drawn, radius)];
-    final blends = <double>[0];
-    final inner = drawn.deflate(_neck);
-    if (drop != null && !(inner.contains(drop.topLeft) && inner.contains(drop.bottomRight))) {
-      final r = math.min(drop.shortestSide / 2, (menu.anchorRadius ?? double.infinity) * (drop.width / math.max(1.0, live.width)));
-      pills.add(GlassPill(drop, r));
-      blends.add(_neck);
-    }
-    final shape = drop == null ? drawn : drawn.expandToInclude(drop);
-    final box = shape.inflate(32);
-    final finger = _finger;
-    final contentScale = drawn.width / card.width;
-    Widget glyphLayer = const SizedBox.shrink();
+  _MenuFrame _returnFrame(_MenuFrame from, Rect live, double u) {
+    final menu = widget.menu;
+    final q = (menu.morph ? MenuReturnMotion.toButton : MenuReturnMotion.travel).transform(u);
+    final point = _seed(live, from.body.rect);
+    final target = menu.morph ? live : Rect.fromLTWH(point.dx, point.dy, 0, 0);
+    final radius = math.min(target.shortestSide / 2, menu.anchorRadius ?? double.infinity);
+    GlassPill toward(GlassPill pill) =>
+        GlassPill(Rect.lerp(pill.rect, target, q)!, ui.lerpDouble(pill.effectiveRadius, radius, q)!);
+    final body = toward(from.body);
+    // Only a menu interrupted while its two outlines were still visible has
+    // a second drop to return. An open menu already has a single outline.
+    final drop = from.drop;
+    final mix = const Interval(.30, .86, curve: Curves.easeInOut).transform(q);
+    final carrier =
+        from.carrier ?? Rect.fromCenter(center: from.body.rect.center, width: target.width, height: target.height);
+    return (
+      body: body,
+      drop: drop != null && q < 1 ? toward(drop) : null,
+      carrier: menu.morph ? Rect.lerp(carrier, target, q) : null,
+      neck: from.neck * (1 - q),
+      layout: from.layout,
+      pull: from.pull * (1 - q),
+      content: from.content * (1 - mix),
+      blur: ui.lerpDouble(from.blur, 4, mix)!,
+      glyph: menu.morph ? ui.lerpDouble(from.glyph, 1, mix)! : 0,
+      surface: menu.morph ? 1 : from.surface * (1 - const Interval(.28, .90, curve: Curves.easeInOut).transform(q)),
+      shadow: from.shadow * (1 - q),
+      buttonMaterial: menu.morph ? ui.lerpDouble(from.buttonMaterial, 1, q)! : 0,
+    );
+  }
+
+  Widget _frame(Widget body, double raw, Rect anchor, Rect card, Offset paneOrigin, bool dark) {
+    final menu = widget.menu;
     final origin = menu.origin;
-    final image = origin?.glyph, g = origin?.glyphRect, a = origin?.anchorRect;
-    if (image != null && g != null && a != null && drop != null && glyph > .01 && a.width > 0 && a.height > 0) {
-      // The glyph rides in the drop, placed as it sat in the control.
-      final kx = drop.width / a.width, ky = drop.height / a.height;
-      final at = Rect.fromLTWH(drop.left + (g.left - a.left) * kx, drop.top + (g.top - a.top) * ky, g.width * kx, g.height * ky);
-      Widget picture = RawImage(image: image, fit: BoxFit.fill);
-      if (glyphBlur > .1) picture = ImageFiltered(imageFilter: ui.ImageFilter.blur(sigmaX: glyphBlur, sigmaY: glyphBlur), child: picture);
-      glyphLayer = Positioned.fromRect(rect: at, child: IgnorePointer(child: Opacity(opacity: glyph.clamp(0.0, 1.0), child: picture)));
+    final status = widget.animation.status;
+    if (status == AnimationStatus.dismissed || (origin?.ended ?? false)) return const SizedBox.shrink();
+    final coverage = origin?.coverage ?? 1.0;
+    // The trigger can leave the layout before the route has finished closing.
+    _lastAnchor = menu.returnAnchor?.call() ?? _lastAnchor;
+    final initial = anchor.shift(paneOrigin);
+    final live = _lastAnchor == null ? initial : menu.placementAnchor(_lastAnchor!);
+    final worldCard = card.shift(paneOrigin);
+    final closing = status == AnimationStatus.reverse;
+    late final _MenuFrame frame;
+    if (closing) {
+      final from = _lastOpenFrame;
+      if (from == null) return const SizedBox.shrink();
+      frame = _returnFrame(from, live, MenuReturnMotion.progress(raw, _closeRaw ?? raw));
+      _restRect = frame.body.rect;
+    } else {
+      frame = _openingFrame(raw, live, worldCard, coverage);
+      _lastOpenFrame = frame;
     }
-    Widget inside = Opacity(opacity: content.clamp(0.0, 1.0), child: body);
-    if (contentBlur > .1) {
-      inside = ImageFiltered(imageFilter: ui.ImageFilter.blur(sigmaX: contentBlur, sigmaY: contentBlur), child: inside);
+    final drawn = frame.body.rect;
+    _lastRect = drawn;
+    final drop = frame.drop;
+    final box = (drop == null ? drawn : drawn.expandToInclude(drop.rect)).inflate(32);
+    final local = -box.topLeft;
+    final finger = _finger;
+    final swell = _swell.value.clamp(0.0, 1.3);
+    final carrier = frame.carrier?.shift(local);
+    final image = origin?.glyph, g = origin?.glyphRect, a = origin?.anchorRect;
+    final inkOpacity = frame.glyph * (origin?.glyphCoverage ?? 0);
+    Widget? glyphLayer;
+    if (image != null && g != null && a != null && carrier != null && inkOpacity > .001 && !a.isEmpty) {
+      final kx = carrier.width / a.width, ky = carrier.height / a.height;
+      final at = Rect.fromLTWH(
+        carrier.left + (g.left - a.left) * kx,
+        carrier.top + (g.top - a.top) * ky,
+        g.width * kx,
+        g.height * ky,
+      );
+      Widget picture = RawImage(image: image, fit: BoxFit.fill);
+      final blur = 4 * (1 - frame.glyph);
+      if (blur > .1) {
+        picture = ImageFiltered(
+          imageFilter: ui.ImageFilter.blur(sigmaX: blur, sigmaY: blur),
+          child: picture,
+        );
+      }
+      glyphLayer = Positioned.fromRect(
+        rect: at,
+        child: IgnorePointer(
+          child: Opacity(opacity: inkOpacity, child: picture),
+        ),
+      );
+    }
+    final opticalShare = origin != null && origin.material == null ? 1 - frame.buttonMaterial : 1.0;
+    final surfaceOpacity = coverage * frame.surface * opticalShare;
+    Widget inside = Opacity(opacity: frame.content * coverage * frame.surface, child: body);
+    if (frame.blur > .1) {
+      inside = ImageFiltered(
+        imageFilter: ui.ImageFilter.blur(sigmaX: frame.blur, sigmaY: frame.blur),
+        child: inside,
+      );
     }
     return Stack(
       children: [
         Positioned.fromRect(
           key: const ValueKey('menu glass'),
-          rect: box,
+          rect: box.shift(-paneOrigin),
           child: IgnorePointer(
-            child: Opacity(
-              opacity: surface,
-              child: GooGlass(
-                key: const ValueKey('menu morph surface'),
-                shape: GooShape([for (final p in pills) p.shift(-box.topLeft)], blends: blends),
-                captureBounds: card.expandToInclude(anchor).expandToInclude(live).inflate(48).shift(-box.topLeft),
-                variant: GlassVariant.thick,
-                shadow: GlassShadow.menu,
-                shadowOpacity: shadow,
-                brightness: 1 + (dark ? .10 : .05) * swell,
-                glowAt: finger == null ? null : finger - paneOrigin - box.topLeft,
-                glow: _glow.value.clamp(0.0, 1.0) * .7,
-              ),
+            ignoring: closing,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: Opacity(
+                      opacity: surfaceOpacity,
+                      child: GooGlass(
+                        key: const ValueKey('menu morph surface'),
+                        shape: GooShape([
+                          frame.body.shift(local),
+                          if (drop != null) drop.shift(local),
+                        ], blends: drop == null ? null : [0, frame.neck]),
+                        captureBounds: worldCard
+                            .expandToInclude(initial)
+                            .expandToInclude(live)
+                            .inflate(48)
+                            .shift(local),
+                        variant: GlassVariant.thick,
+                        blendTo: origin?.material,
+                        materialProgress: frame.buttonMaterial,
+                        shadow: GlassShadow.menu,
+                        shadowOpacity: frame.shadow,
+                        brightness: 1 + (dark ? .10 : .05) * swell * (1 - frame.buttonMaterial),
+                        glowAt: finger?.translate(local.dx, local.dy),
+                        glow: _glow.value.clamp(0.0, 1.0) * .7 * (1 - frame.buttonMaterial),
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned.fromRect(
+                  key: const ValueKey('menu rows'),
+                  rect: drawn.shift(local),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(frame.body.effectiveRadius),
+                    child: OverflowBox(
+                      minWidth: frame.layout.width,
+                      maxWidth: frame.layout.width,
+                      minHeight: frame.layout.height,
+                      maxHeight: frame.layout.height,
+                      child: Transform.translate(
+                        offset: frame.pull * .3,
+                        child: Transform.scale(scale: drawn.width / frame.layout.width, child: inside),
+                      ),
+                    ),
+                  ),
+                ),
+                if (glyphLayer != null) KeyedSubtree(key: const ValueKey('menu glyph'), child: glyphLayer),
+              ],
             ),
           ),
         ),
-        Positioned.fromRect(
-          key: const ValueKey('menu rows'),
-          rect: drawn,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(radius),
-            child: OverflowBox(
-              minWidth: card.width,
-              maxWidth: card.width,
-              minHeight: card.height,
-              maxHeight: card.height,
-              child: Transform.translate(
-                offset: pull * .3,
-                child: Transform.scale(scale: contentScale, child: inside),
-              ),
-            ),
-          ),
-        ),
-        KeyedSubtree(key: const ValueKey('menu glyph'), child: glyphLayer),
       ],
     );
   }
@@ -840,6 +952,18 @@ class _MenuBodyState<T> extends State<_MenuBody<T>> with SingleTickerProviderSta
   double _scrollStart = 0;
 
   @override
+  void didUpdateWidget(covariant _MenuBody<T> oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.held && !widget.held) {
+      _dwell?.cancel();
+      _edgeScroll?.cancel();
+      _branchPoint = null;
+      _lastPoint = null;
+      _light(null);
+    }
+  }
+
+  @override
   void dispose() {
     _dwell?.cancel();
     _edgeScroll?.cancel();
@@ -853,7 +977,7 @@ class _MenuBodyState<T> extends State<_MenuBody<T>> with SingleTickerProviderSta
   Rect? _globalRect(GlobalKey? key) {
     final box = key?.currentContext?.findRenderObject() as RenderBox?;
     if (box == null || !box.attached || !box.hasSize) return null;
-    return box.localToGlobal(Offset.zero) & box.size;
+    return MatrixUtils.transformRect(box.getTransformTo(null), Offset.zero & box.size);
   }
 
   bool _enabled(MenuEntry<T> e) => switch (e) {

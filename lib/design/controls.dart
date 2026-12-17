@@ -112,6 +112,9 @@ class _ElasticPressState extends State<ElasticPress> with SingleTickerProviderSt
 
   @override
   void dispose() {
+    // Pointer up/cancel can still be delivered to the original hit-test path.
+    _pointer = null;
+    _tracking = false;
     _detachScroll();
     _m.dispose();
     super.dispose();
@@ -349,7 +352,10 @@ class GlassButton extends StatelessWidget {
       );
     }
     if (onMenu != null) {
-      button = MenuSource(child: MenuHoldGesture(onStart: open, child: button));
+      button = MenuSource(
+        material: (variant: variant, shadow: shadow, tint: tinted ? scheme.primary : null),
+        child: MenuHoldGesture(onStart: open, child: button),
+      );
     }
     if (tooltip != null) {
       button = Tooltip(message: tooltip!, triggerMode: onMenu == null ? null : TooltipTriggerMode.manual, child: button);
@@ -468,6 +474,7 @@ class MenuIconButton extends StatelessWidget {
         button: true,
         label: label,
         child: MenuSource(
+          material: null,
           child: Builder(
             builder: (anchor) => MenuHoldGesture(
               onStart: (drag) => onMenu(anchor, drag),
@@ -499,19 +506,25 @@ class MenuIconButton extends StatelessWidget {
 // Controls that turn into their menu
 // ---------------------------------------------------------------------------
 
-/// A control that turns into the glass menu it opens. While the menu is up
-/// the control is hidden: the menu grows out of a drop of glass shaped like
-/// the control and carrying a snapshot of its glyph, and on closing melts
-/// back into that drop, which becomes the control again.
+/// A control that shares its outline with the menu while they trade places.
 class MenuSource extends StatefulWidget {
-  const MenuSource({super.key, required this.child, this.onHidden});
+  const MenuSource({
+    super.key,
+    required this.child,
+    this.onHidden,
+    this.onVisibilityChanged,
+    this.material = (variant: GlassVariant.clear, shadow: GlassShadow.button, tint: null),
+  });
 
   final Widget child;
+  /// Null for an icon that sits directly on its parent's surface.
+  final GlassMaterial? material;
 
-  /// For a control whose glass an ancestor draws (a fused row of drops):
-  /// told when the control hides behind its menu and when it is back, so the
-  /// shared outline can leave it out meanwhile.
+  /// Called when the control becomes fully hidden or starts to show again.
   final ValueChanged<bool>? onHidden;
+
+  /// Lets a shared glass surface follow the visibility of this one action.
+  final ValueChanged<double>? onVisibilityChanged;
 
   static MenuSourceState? maybeOf(BuildContext context) => context.findAncestorStateOfType<MenuSourceState>();
 
@@ -521,10 +534,10 @@ class MenuSource extends StatefulWidget {
 
 class MenuSourceState extends State<MenuSource> {
   final _glyph = GlobalKey(debugLabel: 'menu source glyph');
-  int _holds = 0;
-  bool _hidden = false;
+  final _origins = <MenuOrigin>{};
+  double _visibility = 1;
 
-  bool get hidden => _hidden;
+  bool get hidden => _visibility == 0;
 
   /// The control's outline on screen.
   Rect? get globalRect {
@@ -533,13 +546,12 @@ class MenuSourceState extends State<MenuSource> {
     return MatrixUtils.transformRect(box.getTransformTo(null), Offset.zero & box.size);
   }
 
-  /// Starts turning into a menu: once this frame is drawn the glyph is
-  /// captured and the control hidden, until [MenuOrigin.end]. [anchor]
+  /// Captures the glyph after paint, before the handoff starts. [anchor]
   /// measures the control's visible outline (with any press transform), so
   /// the glyph can be placed in it.
   MenuOrigin begin({Rect? Function()? anchor}) {
     final origin = MenuOrigin._(this);
-    _holds++;
+    _origins.add(origin);
     SchedulerBinding.instance.addPostFrameCallback((_) => _capture(origin, anchor));
     SchedulerBinding.instance.ensureVisualUpdate();
     return origin;
@@ -558,24 +570,26 @@ class MenuSourceState extends State<MenuSource> {
           origin.glyph = null;
         }
       }
-      _setHidden(_holds > 0);
     }
     origin.ready.value = true;
+    _updateVisibility();
   }
 
-  void _release() {
-    if (_holds > 0) _holds--;
-    if (mounted) _setHidden(_holds > 0);
-  }
-
-  void _setHidden(bool value) {
-    if (_hidden == value) return;
-    setState(() => _hidden = value);
-    widget.onHidden?.call(value);
+  void _updateVisibility() {
+    if (!mounted) return;
+    final value = _origins.fold(1.0, (v, origin) => math.min(v, 1 - origin.coverage));
+    if (_visibility == value) return;
+    final wasHidden = hidden;
+    setState(() => _visibility = value);
+    if (wasHidden != hidden) widget.onHidden?.call(hidden);
+    widget.onVisibilityChanged?.call(value);
   }
 
   @override
-  Widget build(BuildContext context) => Opacity(opacity: _hidden ? 0 : 1, child: widget.child);
+  Widget build(BuildContext context) => IgnorePointer(
+    ignoring: _visibility < 1,
+    child: Opacity(opacity: _visibility, child: widget.child),
+  );
 }
 
 /// The part of a [MenuSource] its menu carries away (the icon or label,
@@ -591,26 +605,74 @@ class MenuSourceGlyph extends StatelessWidget {
 
 /// A menu's hold on the control it grew out of.
 class MenuOrigin {
-  MenuOrigin._(this._source);
+  MenuOrigin._(this._source) : material = _source.widget.material;
 
   final MenuSourceState _source;
+  final GlassMaterial? material;
 
   /// The control's glyph, captured just before it was hidden, where it was,
   /// and the control's outline at that moment.
   ui.Image? glyph;
   Rect? glyphRect, anchorRect;
 
-  /// True once the control is hidden and the menu may draw in its place.
+  /// True once the glyph has been captured and the menu can start painting.
   final ready = ValueNotifier<bool>(false);
   bool _ended = false;
+  Animation<double>? _clock;
+  double? _closingFrom;
+  double _coverageAtPop = 1;
+  static const _departure = Interval(0, .14, curve: Curves.easeInOut);
 
   bool get ended => _ended;
+
+  /// The share painted by the overlay. Both surfaces read the same clock.
+  double get coverage => _overlayShare(MenuReturnMotion.revealButton);
+
+  /// The carried ink stays legible while its glass dissolves into the button.
+  double get glyphCoverage => _overlayShare(MenuReturnMotion.releaseGlyph);
+
+  double _overlayShare(Curve release) {
+    if (!ready.value || _ended) return 0;
+    final clock = _clock;
+    if (clock == null) return 1;
+    final start = _closingFrom;
+    if (start == null) return _departure.transform(clock.value);
+    final u = MenuReturnMotion.progress(clock.value, start);
+    return _coverageAtPop * (1 - release.transform(u));
+  }
+
+  void follow(Animation<double> route) {
+    _detach();
+    _closingFrom = null;
+    _clock = route
+      ..addStatusListener(_directionChanged)
+      ..addListener(_source._updateVisibility);
+    _source._updateVisibility();
+  }
+
+  void _directionChanged(AnimationStatus status) {
+    if (status == AnimationStatus.reverse) {
+      _coverageAtPop = coverage;
+      _closingFrom = _clock!.value;
+    } else if (status == AnimationStatus.forward) {
+      _closingFrom = null;
+    }
+  }
+
+  void _detach() {
+    _clock
+      ?..removeListener(_source._updateVisibility)
+      ..removeStatusListener(_directionChanged);
+    _clock = null;
+  }
 
   /// The menu has gone: the control shows again in its place.
   void end() {
     if (_ended) return;
     _ended = true;
-    _source._release();
+    _detach();
+    _source._origins.remove(this);
+    _source._updateVisibility();
     if (!ready.value) ready.value = true;
     final image = glyph;
     glyph = null;
@@ -928,8 +990,19 @@ class GlassActionRow extends StatefulWidget {
 }
 
 class _GlassActionRowState extends State<GlassActionRow> with SingleTickerProviderStateMixin, GooPressState {
-  /// Drops currently turned into their menu, left out of the shared outline.
-  final _hidden = <int>{};
+  /// A partly covered drop recedes inside the menu while its neighbours stay put.
+  final _visibility = <int, double>{};
+
+  @override
+  void didUpdateWidget(covariant GlassActionRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _visibility.removeWhere(
+      (i, _) =>
+          widget.gap == 0 ||
+          i >= widget.items.length ||
+          (widget.items[i].onMenu == null && widget.items[i].onAnchoredPress == null),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -958,9 +1031,17 @@ class _GlassActionRowState extends State<GlassActionRow> with SingleTickerProvid
             if (i == active) rect = stretchRect(rect, tug);
             final pill = GlassPill(rect, rect.shortestSide / 2);
             items.add(pill);
-            if (_hidden.contains(i)) continue;
-            pills.add(pill);
-            blends.add(pills.length > 1 && (i == active || i - 1 == active) ? neck : 0);
+            final visible = _visibility[i] ?? 1.0;
+            if (visible == 0) continue;
+            pills.add(
+              visible == 1
+                  ? pill
+                  : GlassPill.capsule(
+                      Rect.fromCenter(center: rect.center, width: rect.width * visible, height: rect.height * visible),
+                    ),
+            );
+            final join = math.min(visible, _visibility[i - 1] ?? 1.0);
+            blends.add(pills.length > 1 && (i == active || i - 1 == active) ? neck * join : 0);
           }
           if (pills.isEmpty) pills.add(GlassPill(Rect.fromCenter(center: items.first.rect.center, width: 0, height: 0), 0));
           return SizedBox(
@@ -1012,7 +1093,7 @@ class _GlassActionRowState extends State<GlassActionRow> with SingleTickerProvid
     if (item.onMenu == null && item.onAnchoredPress == null) return child;
     return MenuSource(
       key: ValueKey('menu source $i'),
-      onHidden: (hidden) => setState(() => hidden ? _hidden.add(i) : _hidden.remove(i)),
+      onVisibilityChanged: (value) => setState(() => _visibility[i] = value),
       child: MenuSourceGlyph(child: child),
     );
   }
@@ -1056,6 +1137,12 @@ class _GooItemState extends State<GooItem> {
   bool _hover = false;
   bool _focusHighlight = false;
   int? _pointer;
+  @override
+  void dispose() {
+    _pointer = null;
+    super.dispose();
+  }
+
   void _activate() {
     if (!widget.item.enabled) return;
     final box = context.findRenderObject() as RenderBox?;
@@ -1201,12 +1288,13 @@ class GlassSearchMorph extends StatefulWidget {
     this.leadingAlignment = Alignment.center,
     this.size,
     this.maxFieldWidth = 560,
+    this.expandedSlotWidth,
   });
 
   final bool open;
 
   /// The group's actions. The first is the search action: its icon becomes
-  /// the field's icon.
+  /// the field's icon. With no actions, [leading] fills the collapsed capsule.
   final List<GlassGroupItem> items;
 
   /// The field's content (text field and its controls), laid out after the
@@ -1218,6 +1306,9 @@ class GlassSearchMorph extends StatefulWidget {
   final AlignmentGeometry leadingAlignment;
   final double? size;
   final double maxFieldWidth;
+
+  /// Final width available after the surrounding toolbar buttons retract.
+  final double? expandedSlotWidth;
 
   @override
   State<GlassSearchMorph> createState() => _GlassSearchMorphState();
@@ -1258,13 +1349,14 @@ class _GlassSearchMorphState extends State<GlassSearchMorph> with SingleTickerPr
     final scheme = context.scheme;
     final glass = GlassTheme.of(context);
     final n = widget.items.length;
-    final gw = s * n;
-    final e = _t.value.clamp(0.0, 1.0);
-    final e1 = e.clamp(0.0, 1.0);
+    final titleOnly = n == 0;
+    final gw = titleOnly ? w : s * n;
+    final e1 = _t.value.clamp(0.0, 1.0);
     final openW = math.max(gw, math.min(w, widget.maxFieldWidth));
-    double leftAt(double v) => w - (gw + (openW - gw) * v);
-    final fieldLeft = leftAt(e);
+    final fieldLeft = w - (gw + (openW - gw) * e1);
     final field = Rect.fromLTRB(fieldLeft, 0, w, s);
+    final layoutWidth = math.max(gw, math.min(widget.expandedSlotWidth ?? w, widget.maxFieldWidth));
+    final contentWidth = math.max(0.0, layoutWidth - s * 1.02);
     final p = press.value.clamp(0.0, 1.4);
 
     final pressShare = (1 - e1 * 3).clamp(0.0, 1.0);
@@ -1272,29 +1364,27 @@ class _GlassSearchMorphState extends State<GlassSearchMorph> with SingleTickerPr
     final iconLeft = (w - gw) + (fieldLeft + s * 0.1 - (w - gw)) * Curves.easeOutCubic.transform(e1);
     // The content trails the gliding icon, so they never overlap.
     final contentLeft = math.max(fieldLeft + s * 1.02, iconLeft + s * 0.92);
-    final first = widget.items.first;
+    final titleOpacity = (1 - e1 / .45).clamp(0.0, 1.0);
+    final title = Opacity(
+      opacity: titleOpacity,
+      child: Transform.scale(scale: titleOnly ? 1 : 1 - .08 * e1, child: widget.leading),
+    );
     return SizedBox(
       width: w,
       height: s,
       child: Stack(
         clipBehavior: Clip.none,
         children: [
-          if (widget.leading != null && e1 < 0.995)
+          if (widget.leading != null && e1 < .995)
             Positioned(
               key: const ValueKey('leading'),
               left: 0,
               top: 0,
               bottom: 0,
-              right: gw + 10,
+              right: titleOnly ? 0 : gw + 10,
               child: IgnorePointer(
                 ignoring: e1 > 0.15,
-                child: Align(
-                  alignment: widget.leadingAlignment,
-                  child: Opacity(
-                    opacity: (1 - e1 / 0.45).clamp(0.0, 1.0),
-                    child: Transform.scale(scale: 1 - 0.08 * e1, child: widget.leading),
-                  ),
-                ),
+                child: titleOnly ? title : Align(alignment: widget.leadingAlignment, child: title),
               ),
             ),
           Positioned.fill(
@@ -1309,23 +1399,27 @@ class _GlassSearchMorphState extends State<GlassSearchMorph> with SingleTickerPr
                   Positioned.fill(
                     key: const ValueKey('glass'),
                     child: IgnorePointer(
-                      child: GooGlass(
-                        shape: GooShape.single(field, s / 2),
-                        captureBounds: widget.open || e1 > 0.001 ? Rect.fromLTRB(w - openW, 0, w, s) : null,
-                        variant: GlassVariant.clear,
-                        tintOpacity:
-                            glass.tintOpacity * (GlassVariant.clear.tint + (GlassVariant.regular.tint - GlassVariant.clear.tint) * e1),
-                        lensStrength: 1 - 0.13 * e1,
-                        shadow: GlassShadow.button,
-                        brightness: 1 + 0.10 * p,
-                        glowAt: touch,
-                        glow: glow.value,
-                        grouped: true,
+                      child: Opacity(
+                        opacity: titleOnly ? 1 - titleOpacity : 1,
+                        child: GooGlass(
+                          shape: GooShape.single(field, s / 2),
+                          captureBounds: widget.open || e1 > 0.001 ? Rect.fromLTRB(w - openW, 0, w, s) : null,
+                          variant: GlassVariant.clear,
+                          tintOpacity:
+                              glass.tintOpacity *
+                              (GlassVariant.clear.tint + (GlassVariant.regular.tint - GlassVariant.clear.tint) * e1),
+                          lensStrength: 1 - 0.13 * e1,
+                          shadow: GlassShadow.button,
+                          brightness: 1 + 0.10 * p,
+                          glowAt: touch,
+                          glow: glow.value,
+                          grouped: true,
+                        ),
                       ),
                     ),
                   ),
                   // The group's actions while closed.
-                  if (e1 < 0.6)
+                  if (!titleOnly && e1 < 0.6)
                     Positioned(
                       key: const ValueKey('items'),
                       left: w - gw,
@@ -1381,11 +1475,14 @@ class _GlassSearchMorphState extends State<GlassSearchMorph> with SingleTickerPr
                     width: s,
                     height: s,
                     child: IgnorePointer(
-                      child: Center(
-                        child: Icon(
-                          first.icon,
-                          size: s * 0.46 - (s * 0.46 - 19) * e1,
-                          color: Color.lerp(scheme.onSurface, scheme.primary, e1),
+                      child: Opacity(
+                        opacity: titleOnly ? e1 : 1,
+                        child: Center(
+                          child: Icon(
+                            widget.items.firstOrNull?.icon ?? Icons.search_rounded,
+                            size: s * 0.46 - (s * 0.46 - 19) * e1,
+                            color: Color.lerp(scheme.onSurface, scheme.primary, e1),
+                          ),
                         ),
                       ),
                     ),
@@ -1404,8 +1501,8 @@ class _GlassSearchMorphState extends State<GlassSearchMorph> with SingleTickerPr
                           child: ClipRect(
                             child: OverflowBox(
                               alignment: Alignment.centerLeft,
-                              minWidth: math.max(0.0, openW - s * 1.02),
-                              maxWidth: math.max(0.0, openW - s * 1.02),
+                              minWidth: contentWidth,
+                              maxWidth: contentWidth,
                               child: widget.field,
                             ),
                           ),

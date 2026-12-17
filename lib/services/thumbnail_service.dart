@@ -30,6 +30,13 @@ class ThumbnailService {
     });
   }
 
+  /// The cover last made for these arguments, if any, without checking that
+  /// it is still current: what to show at once while [cover] confirms it.
+  File? peek(String pdfPath, {int page = 1, double width = 320}) {
+    if (!width.isFinite || width <= 0) return null;
+    return _cached['$pdfPath#$page#${width.clamp(1, 1024).round()}']?.file;
+  }
+
   void invalidate(String pdfPath) {
     _cached.removeWhere((k, _) => k.startsWith('$pdfPath#'));
   }

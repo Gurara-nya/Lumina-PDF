@@ -42,14 +42,16 @@ List<MenuItem<int>> _colors([Color? current]) => [
 /// into a clear glass lens that magnifies the action beneath it; slide along
 /// the capsule and release to choose. Holding a marker opens its colours.
 class TextSelectionActions extends StatelessWidget {
-  const TextSelectionActions({super.key, required this.onAction, this.onCopy});
+  const TextSelectionActions({super.key, required this.onAction, this.onCopy, this.onTranslate});
   final void Function(TextAction action, Color color) onAction;
   final VoidCallback? onCopy;
+  final VoidCallback? onTranslate;
 
   @override
   Widget build(BuildContext context) {
     final items = <_ActionSpec>[
       if (onCopy != null) _ActionSpec(icon: Icons.copy_rounded, label: '复制', onTap: onCopy!),
+      if (onTranslate != null) _ActionSpec(icon: Icons.translate_rounded, label: '翻译', onTap: onTranslate!),
       for (final action in TextAction.values)
         _ActionSpec(
           icon: action.icon,

@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:lumina_pdf/design/glass.dart';
+import 'package:lumina_pdf/design/controls.dart';
 import 'package:lumina_pdf/design/navigation.dart';
 import 'package:lumina_pdf/design/overlays.dart';
 import 'package:lumina_pdf/design/theme.dart';
@@ -73,6 +74,71 @@ Future<List<int>> pixel(WidgetTester tester, Key key, int x, int y) async {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(LiquidGlassEngine.warmUp);
+
+  testWidgets('returning glass matches the button material before it trades places', (tester) async {
+    const key = ValueKey('material handoff');
+    final theme = GlassThemeData.fromScheme(
+      ColorScheme.fromSeed(seedColor: const Color(0xff8844dd), brightness: Brightness.dark),
+      opaqueColor: const Color(0xff302d3a),
+    );
+    await tester.pumpWidget(
+      scene(
+        Stack(
+          children: [
+            const Positioned.fill(child: ColoredBox(color: Colors.white)),
+            Positioned(
+              top: 36,
+              right: 36,
+              child: GlassButton(
+                icon: Icons.more_horiz,
+                tooltip: 'More',
+                size: 48,
+                prominent: true,
+                onMenu: (source, [drag]) => showGlassMenu<int>(
+                  context: source,
+                  anchor: globalRectOf(source),
+                  drag: drag,
+                  entries: const [
+                    MenuItem(value: 1, label: 'First'),
+                    MenuItem(value: 2, label: 'Second'),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+        theme: theme,
+        boundary: key,
+      ),
+    );
+    final button = find.byTooltip('More');
+    final target = tester.getRect(button);
+    final x = target.center.dx.round(), y = target.center.dy.round() - 10;
+    final rest = await pixel(tester, key, x, y);
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    final surface = find.byKey(const ValueKey('menu morph surface'));
+    await tester.tapAt(const Offset(8, 300));
+    await tester.pump();
+    var aligned = 0;
+    for (var i = 0; i < 64 && surface.evaluate().isNotEmpty; i++) {
+      final box = tester.renderObject<RenderBox>(surface);
+      final outline = MatrixUtils.transformRect(
+        box.getTransformTo(null),
+        tester.widget<GooGlass>(surface).shape.path.getBounds(),
+      );
+      if ((outline.topLeft - target.topLeft).distance < .2 &&
+          (outline.bottomRight - target.bottomRight).distance < .2) {
+        aligned++;
+        final shown = await pixel(tester, key, x, y);
+        for (var k = 0; k < 3; k++) {
+          expect(shown[k], closeTo(rest[k], 8), reason: 'preserve the source tint at the seam');
+        }
+      }
+      await tester.pump(const Duration(milliseconds: 8));
+    }
+    expect(aligned, greaterThan(3));
+  });
 
   testWidgets('separate panes share a sample, reuse it through a move, and refresh it on repaint', (tester) async {
     final bg = ValueNotifier(Colors.red);

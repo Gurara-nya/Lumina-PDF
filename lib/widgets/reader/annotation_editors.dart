@@ -314,12 +314,14 @@ class _CommentEditorState extends State<_CommentEditor> {
 
 Future<int?> showJumpToPage(BuildContext context, {required int current, required int count}) async {
   var input = '$current';
+  // Selected, so typing replaces the current page instead of appending to it.
+  final field = TextEditingController(text: input)..selection = TextSelection(baseOffset: 0, extentOffset: input.length);
   final ok = await showAppAlert<bool>(
     context: context,
     title: '跳转到页面',
     message: '输入 1 – $count',
     content: TextFormField(
-      initialValue: input,
+      controller: field,
       onChanged: (value) => input=value,
       autofocus: true,
       keyboardType: TextInputType.number,

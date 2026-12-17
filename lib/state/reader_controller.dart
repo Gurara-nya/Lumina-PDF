@@ -174,6 +174,33 @@ class ReaderController extends ChangeNotifier {
   bool get canRedo => _redo.isNotEmpty;
 
   AnnotationTool get activeTool => _tool;
+
+  bool _toolsOpen = false;
+
+  /// Whether the annotation tool dock is out. The resting reader leaves the
+  /// whole pane to the page; the dock comes when asked for.
+  bool get toolsOpen => _toolsOpen;
+
+  /// Puts the dock away (back to browsing) or brings it out.
+  void setToolsOpen(bool open) {
+    if (_toolsOpen == open) return;
+    _toolsOpen = open;
+    if (!open) {
+      _tool = AnnotationTool.browse;
+      _selectedId = null;
+    }
+    notifyListeners();
+  }
+
+  /// A tool picked from the keyboard: the dock shows which one it is.
+  void pickTool(AnnotationTool tool) {
+    _toolsOpen = true;
+    if (_tool == tool) {
+      notifyListeners();
+      return;
+    }
+    selectTool(tool);
+  }
   AnnotationTool get lastMarkupTool => _lastMarkup;
   AnnotationTool get lastInkTool => _lastInk;
   AnnotationShapeKind get shapeKind => _shapeKind;
@@ -266,10 +293,10 @@ class ReaderController extends ChangeNotifier {
       _currentPage = page;
       changed = pageChanged = true;
     }
-    if (zoom != null && (zoom - _zoom).abs() > 0.004) {
-      _zoom = zoom;
-      changed = true;
-    }
+    // Zoom changes every frame of a pinch. Nothing that listens to the
+    // reader shows it (the zoom readout listens to the viewer), so it never
+    // rebuilds the reader, its pages' marks or its panels.
+    if (zoom != null) _zoom = zoom;
     if (!changed) return;
     notifyListeners();
     if (pageChanged || totalPages != null) {
@@ -278,7 +305,7 @@ class ReaderController extends ChangeNotifier {
         pageCount: _pageCount > 0 ? _pageCount : null,
         annotationCount: _annotations.length,
       );
-      _scheduleSidecar();
+      _scheduleSidecar(positionOnly: true);
     }
   }
 
@@ -329,6 +356,20 @@ class ReaderController extends ChangeNotifier {
     if (_searchActive == active) return;
     _searchActive = active;
     if (active) _hudVisible = true;
+    notifyListeners();
+  }
+
+  int _searchFocusRequests = 0;
+
+  /// Counts requests to put the keyboard in the search field (Ctrl+F while
+  /// searching, after the page took the focus).
+  int get searchFocusRequests => _searchFocusRequests;
+
+  /// Opens search, or returns the keyboard to its field.
+  void focusSearch() {
+    _searchFocusRequests++;
+    _hudVisible = true;
+    _searchActive = true;
     notifyListeners();
   }
 
@@ -560,13 +601,23 @@ class ReaderController extends ChangeNotifier {
     colorMode: _readingColorMode.name,
   );
 
-  void _scheduleSidecar() {
+  /// Whether the pending sidecar save carries an edit (rather than only the
+  /// reading position).
+  bool _sidecarForEdit = false;
+
+  /// Edits are saved shortly after the last one. Turning pages only moves the
+  /// reading position, which is saved once reading pauses (and whenever the
+  /// app hides or closes), instead of rewriting every mark on each page.
+  void _scheduleSidecar({bool positionOnly = false}) {
+    if (positionOnly && _sidecarForEdit && (_sidecarDebounce?.isActive ?? false)) return;
     _sidecarDebounce?.cancel();
-    _sidecarDebounce = Timer(const Duration(milliseconds: 450), saveSidecar);
+    _sidecarForEdit = !positionOnly;
+    _sidecarDebounce = Timer(positionOnly ? const Duration(seconds: 4) : const Duration(milliseconds: 450), saveSidecar);
   }
 
   Future<void> saveSidecar() async {
     _sidecarDebounce?.cancel();
+    _sidecarForEdit = false;
     if (!_loaded) return;
     try {
       await storage.saveBundle(filePath, currentBundleSnapshot());

@@ -14,16 +14,22 @@ import '../services/document_file_service.dart';
 import '../services/sample_pdf_service.dart';
 import '../services/storage_service.dart';
 import '../services/thumbnail_service.dart';
+import 'translation_controller.dart';
 
 /// Shell destinations.
 enum ShellPage { library, annotations, settings }
 
 /// App-wide state: preferences, the library, open documents and navigation.
 class AppController extends ChangeNotifier {
-  AppController({StorageService? storage, SamplePdfService? sampleService, DocumentFileService? files})
-    : storage = storage ?? StorageService(),
-      _sampleService = sampleService ?? SamplePdfService(),
-      files = files ?? DocumentFileService() {
+  AppController({
+    StorageService? storage,
+    SamplePdfService? sampleService,
+    DocumentFileService? files,
+    TranslationController? translation,
+  }) : storage = storage ?? StorageService(),
+       _sampleService = sampleService ?? SamplePdfService(),
+       files = files ?? DocumentFileService(),
+       translation = translation ?? TranslationController() {
     thumbnails = ThumbnailService(this.storage);
   }
 
@@ -31,6 +37,9 @@ class AppController extends ChangeNotifier {
   final SamplePdfService _sampleService;
   final DocumentFileService files;
   late final ThumbnailService thumbnails;
+
+  /// Selection translation, shared by every reader.
+  final TranslationController translation;
   final _uuid = const Uuid();
 
   AppPreferences _prefs = const AppPreferences();
@@ -42,6 +51,10 @@ class AppController extends ChangeNotifier {
   bool _initialized = false;
   Map<String, int> _activity = {};
   Timer? _activitySave;
+
+  /// Reading position and counts change with every page turned; the library
+  /// file is written once they settle (and before the app hides or exits).
+  Timer? _recentsSave;
 
   /// Where the last "open" gesture started (for the container transition).
   final ValueNotifier<Rect?> launchOrigin = ValueNotifier<Rect?>(null);
@@ -111,6 +124,7 @@ class AppController extends ChangeNotifier {
     _prefs = await storage.loadPreferences();
     _recents = await storage.loadRecentDocuments();
     _activity = await storage.loadActivity();
+    await translation.load();
     unawaited(files.purgeRenderCache());
     try {
       final sample = await _sampleService.ensureSamplePdf();
@@ -414,12 +428,14 @@ class AppController extends ChangeNotifier {
     }
     _recents[idx] = next;
     _notify(library: true);
-    await _saveRecents();
+    _recentsSave?.cancel();
+    _recentsSave = Timer(const Duration(seconds: 3), () => unawaited(_saveRecents()));
   }
 
   /// Saves the library list; a failed write leaves the previous file and is
   /// retried with the next change (or on exit).
   Future<void> _saveRecents() async {
+    _recentsSave?.cancel();
     try {
       await storage.saveRecentDocuments(_recents);
     } catch (_) {}
@@ -674,6 +690,7 @@ class AppController extends ChangeNotifier {
       } catch (_) {}
     }
     _activitySave?.cancel();
+    _recentsSave?.cancel();
     await Future.wait([
       storage.saveActivity(_activity).catchError((Object _) {}),
       storage.saveRecentDocuments(_recents).catchError((Object _) {}),
@@ -683,6 +700,8 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     _activitySave?.cancel();
+    _recentsSave?.cancel();
+    translation.dispose();
     launchOrigin.dispose();
     readerBack.dispose();
     _settings.dispose();

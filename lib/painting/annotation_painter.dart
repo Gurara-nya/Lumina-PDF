@@ -64,35 +64,22 @@ void _paintMarkup(Canvas canvas, Size size, double scale, TextMarkupAnnotation a
   }
 }
 
-void _paintInk(Canvas canvas, Size size, double scale, InkAnnotation a, bool darkPage) {
-  if (a.points.isEmpty) return;
-  final w = (a.strokeWidth * scale).clamp(0.6, 80.0);
-  final color = a.color.withValues(alpha: a.isHighlighter ? a.opacity.clamp(0.18, 0.55) : a.opacity.clamp(0.15, 1.0));
-  final blend = a.isHighlighter && !darkPage ? BlendMode.multiply : BlendMode.srcOver;
-  final pts = [for (final p in a.points) p.toOffset(size)];
+/// An ink mark's outline, built once in page units (the page 600 wide) and
+/// drawn scaled: scrolling and zooming repaint every mark on the page, and
+/// smoothing a long stroke on each of those frames adds up.
+typedef _InkShape = ({double aspect, double width, Path path, bool filled, Offset? dot});
 
-  if (a.hasPressure && !a.isHighlighter && pts.length > 1) {
+final _inkShapes = Expando<_InkShape>('ink shapes');
+
+_InkShape _inkShape(InkAnnotation a, double aspect, double width) {
+  final pts = [for (final p in a.points) Offset(p.x * 600, p.y * 600 * aspect)];
+  if (pts.length == 1) return (aspect: aspect, width: width, path: Path(), filled: false, dot: pts.first);
+  if (a.hasPressure && !a.isHighlighter) {
     final smooth = InkGeometry.smooth(pts);
     final radii = [
-      for (var i = 0; i < smooth.length; i++) InkGeometry.radiusFor(w, a.points[i.clamp(0, a.points.length - 1)].pressure),
+      for (var i = 0; i < smooth.length; i++) InkGeometry.radiusFor(width, a.points[i.clamp(0, a.points.length - 1)].pressure),
     ];
-    final outline = InkGeometry.outline(smooth, radii);
-    final path = Path()..addPolygon(outline, true);
-    canvas.drawPath(path, Paint()..color = color..blendMode = blend..isAntiAlias = true);
-    return;
-  }
-
-  final paint = Paint()
-    ..color = color
-    ..strokeWidth = w
-    ..strokeCap = a.isHighlighter ? StrokeCap.square : StrokeCap.round
-    ..strokeJoin = StrokeJoin.round
-    ..style = PaintingStyle.stroke
-    ..blendMode = blend
-    ..isAntiAlias = true;
-  if (pts.length == 1) {
-    canvas.drawCircle(pts.first, w / 2, Paint()..color = color..blendMode = blend);
-    return;
+    return (aspect: aspect, width: width, path: Path()..addPolygon(InkGeometry.outline(smooth, radii), true), filled: true, dot: null);
   }
   final path = Path()..moveTo(pts.first.dx, pts.first.dy);
   if (pts.length == 2) {
@@ -104,7 +91,44 @@ void _paintInk(Canvas canvas, Size size, double scale, InkAnnotation a, bool dar
     }
     path.lineTo(pts.last.dx, pts.last.dy);
   }
-  canvas.drawPath(path, paint);
+  return (aspect: aspect, width: width, path: path, filled: false, dot: null);
+}
+
+void _paintInk(Canvas canvas, Size size, double scale, InkAnnotation a, bool darkPage) {
+  if (a.points.isEmpty || size.width <= 0 || scale <= 0) return;
+  final w = (a.strokeWidth * scale).clamp(0.6, 80.0);
+  final color = a.color.withValues(alpha: a.isHighlighter ? a.opacity.clamp(0.18, 0.55) : a.opacity.clamp(0.15, 1.0));
+  final blend = a.isHighlighter && !darkPage ? BlendMode.multiply : BlendMode.srcOver;
+  final aspect = size.height / size.width;
+  // The width only differs between zooms where it is clamped.
+  final width = w / scale;
+  var shape = _inkShapes[a];
+  if (shape == null || (shape.aspect - aspect).abs() > 1e-4 || (shape.width - width).abs() > 1e-3) {
+    shape = _inkShape(a, aspect, width);
+    _inkShapes[a] = shape;
+  }
+  canvas
+    ..save()
+    ..scale(scale);
+  final dot = shape.dot;
+  if (dot != null) {
+    canvas.drawCircle(dot, width / 2, Paint()..color = color..blendMode = blend);
+  } else if (shape.filled) {
+    canvas.drawPath(shape.path, Paint()..color = color..blendMode = blend..isAntiAlias = true);
+  } else {
+    canvas.drawPath(
+      shape.path,
+      Paint()
+        ..color = color
+        ..strokeWidth = width
+        ..strokeCap = a.isHighlighter ? StrokeCap.square : StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..style = PaintingStyle.stroke
+        ..blendMode = blend
+        ..isAntiAlias = true,
+    );
+  }
+  canvas.restore();
 }
 
 void _paintShape(Canvas canvas, Size size, double scale, ShapeAnnotation a) {

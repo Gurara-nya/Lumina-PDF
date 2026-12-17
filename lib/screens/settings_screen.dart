@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -13,6 +14,7 @@ import '../design/tokens.dart';
 import '../models/document_session.dart';
 import '../models/preferences.dart';
 import '../state/app_controller.dart';
+import '../widgets/translation_settings.dart';
 import 'large_title.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -27,10 +29,19 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _author = TextEditingController(text: widget.app.prefs.author);
 
+  /// Each keystroke in the author field would otherwise rewrite every
+  /// preference and rebuild the app's theme.
+  Timer? _authorSave;
+
   AppController get app => widget.app;
 
   @override
   void dispose() {
+    if (_authorSave?.isActive ?? false) {
+      _authorSave!.cancel();
+      final name = _author.text;
+      app.updatePrefs((p) => p.copyWith(author: name));
+    }
     _author.dispose();
     super.dispose();
   }
@@ -226,6 +237,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ],
           ),
+          TranslationSettingsSection(controller: app.translation, titlePadding: _sectionTitlePad),
           GroupedSection(
             title: '批注与分享',
             titlePadding: _sectionTitlePad,
@@ -245,7 +257,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         controller: _author,
                         textAlign: TextAlign.end,
                         decoration: const InputDecoration(hintText: 'Lumina', filled: false, border: InputBorder.none, enabledBorder: InputBorder.none),
-                        onChanged: (v) => _update((p) => p.copyWith(author: v)),
+                        onChanged: (v) {
+                          _authorSave?.cancel();
+                          _authorSave = Timer(const Duration(milliseconds: 500), () => _update((p) => p.copyWith(author: v)));
+                        },
                       ),
                     ),
                   ],

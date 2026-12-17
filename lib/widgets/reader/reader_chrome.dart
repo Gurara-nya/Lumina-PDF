@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
@@ -27,6 +28,7 @@ class ReaderTopBar extends StatelessWidget {
     required this.onJumpPage,
     required this.onMore,
     required this.onDocuments,
+    this.onToggleTools,
     this.openCount = 1,
     this.companion = false,
     this.backLabel = '返回书架',
@@ -42,6 +44,10 @@ class ReaderTopBar extends StatelessWidget {
   final VoidCallback onJumpPage;
   final GlassMenuOpener onMore;
   final GlassMenuOpener onDocuments;
+
+  /// Brings out or puts away the annotation tools (shown where there is room;
+  /// narrow windows reach them from the More menu and the keyboard).
+  final VoidCallback? onToggleTools;
   final int openCount;
   final bool companion;
 
@@ -60,54 +66,57 @@ class ReaderTopBar extends StatelessWidget {
         return LayoutBuilder(
           builder: (context, limits) {
             final narrow = limits.maxWidth < 480;
-            if (limits.maxWidth < s * 4 + 38 && !searching) {
-              return Row(
-                children: [
-                  GlassButton(icon: Icons.arrow_back_ios_new_rounded, size: s, tooltip: backLabel, onPressed: onBack),
-                  const SizedBox(width: 4),
-                  Expanded(
-                    child: _TitleCapsule(controller: c, title: title, height: s, onTap: onJumpPage, scrolling: true),
-                  ),
-                  const SizedBox(width: 4),
-                  GlassButton(icon: Icons.more_horiz_rounded, size: s, tooltip: '更多', onMenu: onMore),
-                ],
-              );
-            }
-
+            final titleOnly = limits.maxWidth < s * 4 + 38;
             final showPanelButton = limits.maxWidth >= s * 5 + 100;
+            final showTools = onToggleTools != null && limits.maxWidth >= s * 7 + 140;
             final showTabs = openCount > 1 && (!compact || limits.maxWidth >= s * 6 + 130);
-            final gap = narrow ? 5.0 : 9.0;
-            final left = GlassActionRow(
-              size: s,
-              items: [
-                GlassGroupItem(icon: Icons.arrow_back_ios_new_rounded, tooltip: backLabel, onPressed: onBack),
-                if (showPanelButton)
-                  GlassGroupItem(
-                    icon: c.panelOpen ? Icons.view_sidebar_rounded : Icons.view_sidebar_outlined,
-                    tooltip: companion ? (c.panel == ReaderPanel.pages ? '旁屏显示批注' : '旁屏显示缩略图') : '目录 · 批注 · 书签',
-                    selected: c.panelOpen,
-                    badge: c.annotationCount,
-                    onPressed: onTogglePanel,
-                  ),
-                if (showTabs)
-                  GlassGroupItem(
-                    icon: Icons.filter_none_rounded,
-                    tooltip: '打开的文档 (Ctrl+Tab 切换)',
-                    badge: openCount > 1 ? openCount : null,
-                    onMenu: onDocuments,
-                  ),
-              ],
-            );
+            final gap = titleOnly
+                ? 4.0
+                : narrow
+                ? 5.0
+                : 9.0;
+            final left = titleOnly
+                ? GlassButton(icon: Icons.arrow_back_ios_new_rounded, size: s, tooltip: backLabel, onPressed: onBack)
+                : GlassActionRow(
+                    size: s,
+                    items: [
+                      GlassGroupItem(icon: Icons.arrow_back_ios_new_rounded, tooltip: backLabel, onPressed: onBack),
+                      if (showPanelButton)
+                        GlassGroupItem(
+                          icon: c.panelOpen ? Icons.view_sidebar_rounded : Icons.view_sidebar_outlined,
+                          tooltip: companion ? (c.panel == ReaderPanel.pages ? '旁屏显示批注' : '旁屏显示缩略图') : '目录 · 批注 · 书签',
+                          selected: c.panelOpen,
+                          badge: c.annotationCount,
+                          onPressed: onTogglePanel,
+                        ),
+                      if (showTools)
+                        GlassGroupItem(
+                          icon: Icons.draw_outlined,
+                          activeIcon: Icons.draw_rounded,
+                          tooltip: c.toolsOpen ? '收起批注工具 (Esc)' : '批注工具：钢笔、荧光笔、图形、便签… (P)',
+                          selected: c.toolsOpen,
+                          onPressed: onToggleTools,
+                        ),
+                      if (showTabs)
+                        GlassGroupItem(
+                          icon: Icons.filter_none_rounded,
+                          tooltip: '打开的文档 (Ctrl+Tab 切换)',
+                          badge: openCount > 1 ? openCount : null,
+                          onMenu: onDocuments,
+                        ),
+                    ],
+                  );
             final right = GlassButton(icon: Icons.more_horiz_rounded, size: s, tooltip: '更多', onMenu: onMore);
             Widget slot(Widget child, double fraction, Alignment alignment) => IgnorePointer(
               ignoring: fraction < .8,
               child: ExcludeSemantics(
                 excluding: fraction < .8,
-                child: ClipRect(
-                  clipBehavior: fraction >= .999 ? Clip.none : Clip.hardEdge,
-                  child: Align(
+                child: Align(
+                  alignment: alignment,
+                  widthFactor: fraction,
+                  child: Transform.scale(
                     alignment: alignment,
-                    widthFactor: fraction,
+                    scale: fraction,
                     child: Opacity(opacity: fraction, child: child),
                   ),
                 ),
@@ -120,25 +129,36 @@ class ReaderTopBar extends StatelessWidget {
               child: GlassSearchMorph(
                 open: searching,
                 size: s,
+                expandedSlotWidth: narrow ? limits.maxWidth : null,
                 leadingAlignment: compact ? Alignment.centerLeft : Alignment.center,
-                leading: _TitleCapsule(controller: c, title: title, height: s, onTap: onJumpPage, scrolling: !searching),
-                items: [
-                  GlassGroupItem(
-                    icon: Icons.search_rounded,
-                    tooltip: '搜索 (Ctrl+F)',
-                    onPressed: () => c.setSearchActive(true),
-                  ),
-                  GlassGroupItem(
-                    icon: Icons.bookmark_border_rounded,
-                    activeIcon: Icons.bookmark_rounded,
-                    selected: marked,
-                    tooltip: marked ? '移除书签 (Ctrl+B)' : '添加书签 (Ctrl+B)',
-                    onPressed: () => c.toggleBookmark(c.currentPage),
-                  ),
-                ],
+                leading: _TitleCapsule(
+                  controller: c,
+                  title: title,
+                  height: s,
+                  onTap: onJumpPage,
+                  scrolling: !searching,
+                ),
+                items: titleOnly
+                    ? const []
+                    : [
+                        GlassGroupItem(
+                          icon: Icons.search_rounded,
+                          tooltip: '搜索 (Ctrl+F)',
+                          onPressed: () => c.setSearchActive(true),
+                        ),
+                        GlassGroupItem(
+                          icon: Icons.bookmark_border_rounded,
+                          activeIcon: Icons.bookmark_rounded,
+                          selected: marked,
+                          tooltip: marked ? '移除书签 (Ctrl+B)' : '添加书签 (Ctrl+B)',
+                          onPressed: () => c.toggleBookmark(c.currentPage),
+                        ),
+                      ],
                 field: ReaderSearchControls(
                   searcher: searcher,
                   height: s,
+                  active: searching,
+                  focusRequest: c.searchFocusRequests,
                   onClose: () {
                     searcher.resetTextSearch();
                     c.setSearchActive(false);
@@ -271,12 +291,18 @@ class ReaderSearchControls extends StatefulWidget {
     super.key,
     required this.searcher,
     required this.height,
+    this.active = true,
+    this.focusRequest = 0,
     required this.onClose,
     required this.onShowResults,
   });
 
   final PdfTextSearcher searcher;
   final double height;
+  final bool active;
+
+  /// A changed value puts the keyboard back in the field, its text selected.
+  final int focusRequest;
   final VoidCallback onClose;
   final VoidCallback onShowResults;
 
@@ -287,20 +313,41 @@ class ReaderSearchControls extends StatefulWidget {
 class _ReaderSearchControlsState extends State<ReaderSearchControls> {
   final _text = TextEditingController();
   final _focus = FocusNode();
+  Timer? _focusDelay;
   bool _caseSensitive = false;
 
   @override
   void initState() {
     super.initState();
     widget.searcher.addListener(_changed);
+    _syncFocus();
+  }
+
+  @override
+  void didUpdateWidget(covariant ReaderSearchControls oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active != widget.active) {
+      if (widget.active) {
+        _text.clear();
+        _caseSensitive = false;
+      }
+      _syncFocus();
+    } else if (widget.active && oldWidget.focusRequest != widget.focusRequest) {
+      _focusDelay?.cancel();
+      _focus.requestFocus();
+      _text.selection = TextSelection(baseOffset: 0, extentOffset: _text.text.length);
+    }
+  }
+
+  void _syncFocus() {
+    _focusDelay?.cancel();
     // Focus once the field has poured out far enough to type into.
-    Future<void>.delayed(const Duration(milliseconds: 180), () {
-      if (mounted) _focus.requestFocus();
-    });
+    if (widget.active) _focusDelay = Timer(const Duration(milliseconds: 180), _focus.requestFocus);
   }
 
   @override
   void dispose() {
+    _focusDelay?.cancel();
     widget.searcher.removeListener(_changed);
     _text.dispose();
     _focus.dispose();
@@ -359,6 +406,7 @@ class _ReaderSearchControlsState extends State<ReaderSearchControls> {
                 child: TextField(
                   controller: _text,
                   focusNode: _focus,
+                  canRequestFocus: widget.active,
                   style: context.text.bodyMedium,
                   decoration: const InputDecoration(
                     hintText: '搜索全文',

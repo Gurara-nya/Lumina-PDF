@@ -92,6 +92,74 @@ Future<void> _frames(WidgetTester tester, int count) async {
 }
 
 void main() {
+  for (final (grid, dragOutside, platform) in [
+    (true, false, TargetPlatform.android),
+    (false, false, TargetPlatform.android),
+    (true, true, TargetPlatform.windows),
+  ]) {
+    testWidgets('a long-pressed shelf PDF returns to the contact point ($platform, grid $grid, drag outside $dragOutside)', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = platform == TargetPlatform.android ? const Size(390, 844) : const Size(1080, 880);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final app = _StubApp(_StubStorage());
+      await app.updatePrefs((p) => p.copyWith(libraryGrid: grid));
+      await tester.pumpWidget(_wrap(LibraryScreen(app: app), platform: platform));
+      final doc = find.byKey(const ValueKey('sample.pdf'));
+      await tester.ensureVisible(doc);
+      await _frames(tester, 40);
+      final home = tester.getRect(doc);
+      final touch = home.topLeft + Offset(home.width * .70, home.height * .55);
+      final finger = await tester.startGesture(touch);
+      await tester.pump(const Duration(milliseconds: 550));
+      await _frames(tester, 32);
+      final surface = find.byKey(const ValueKey('menu morph surface'));
+      expect(surface, findsOneWidget);
+      const outside = Offset(5, 100);
+      if (dragOutside) {
+          final pin = find.descendant(of: find.byKey(const ValueKey('menu rows')), matching: find.text('置顶'));
+          await finger.moveTo(tester.getCenter(pin));
+        await _frames(tester, 5);
+        await finger.moveTo(outside);
+        await _frames(tester, 5);
+        await finger.up();
+      } else {
+        await finger.up();
+        await _frames(tester, 32);
+        await tester.tapAt(outside);
+      }
+      await tester.pump();
+      var width = double.infinity, distance = double.infinity, alpha = 1.0;
+      for (var i = 0; i < 100 && surface.evaluate().isNotEmpty; i++) {
+        final box = tester.renderObject<RenderBox>(surface);
+        final shape = tester.widget<GooGlass>(surface).shape;
+        final r = MatrixUtils.transformRect(box.getTransformTo(null), shape.path.getBounds());
+        final opacity = tester
+            .widgetList<Opacity>(find.ancestor(of: surface, matching: find.byType(Opacity)))
+            .fold(1.0, (a, w) => a * w.opacity);
+        expect(r.width, lessThanOrEqualTo(width + .1));
+        expect((r.center - touch).distance, lessThanOrEqualTo(distance + .1));
+        expect(opacity, lessThanOrEqualTo(alpha + .001));
+        if (r.width < 24) expect(opacity, lessThan(.05), reason: 'no bead left on the shelf');
+        width = r.width;
+        distance = (r.center - touch).distance;
+        alpha = opacity;
+        await tester.pump(const Duration(milliseconds: 8));
+      }
+      expect(surface, findsNothing);
+      expect(distance, lessThan(.5));
+      expect(width, lessThan(1));
+      expect(alpha, 0);
+      expect(tester.getRect(doc), home);
+      expect(app.openTabs, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 1));
+      app.dispose();
+    });
+  }
+
   testWidgets('buttons keep dragging smoothly far away without cancelling mid-hold', (tester) async {
     double? lastScale;
     Offset? lastPull;

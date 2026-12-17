@@ -3,6 +3,7 @@ import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lumina_pdf/design/controls.dart';
+import 'package:lumina_pdf/design/glass.dart';
 import 'package:lumina_pdf/design/overlays.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -81,6 +82,45 @@ Future<TestGesture> hold(WidgetTester t) async {
 }
 
 void main() {
+  for (final group in [true, false]) {
+    testWidgets('removing the screen with a held menu releases the gesture and ticker (group $group)', (t) async {
+      final picked = <int?>[];
+      await t.pumpWidget(host(picked, group: group));
+      final finger = await hold(t);
+      await t.pumpWidget(const SizedBox.shrink());
+      await finger.cancel();
+      await t.pump();
+      expect(picked, [null]);
+    });
+  }
+
+  testWidgets('lifting back on the trigger keeps the last held frame as the menu becomes modal', (t) async {
+    await t.pumpWidget(host([]));
+    final trigger = t.getCenter(find.byTooltip('Open'));
+    final g = await hold(t);
+    final surface = find.byKey(const ValueKey('menu morph surface'));
+    Rect outline() {
+      final box = t.renderObject<RenderBox>(surface);
+      return MatrixUtils.transformRect(box.getTransformTo(null), t.widget<GooGlass>(surface).shape.path.getBounds());
+    }
+
+    final rest = outline();
+    await g.moveTo(t.getCenter(find.text('First')));
+    for (var i = 0; i < 14; i++) {
+      await t.pump(const Duration(milliseconds: 16));
+    }
+    await g.moveTo(trigger);
+    await t.pump(const Duration(milliseconds: 12));
+    final held = outline();
+    expect(held.width, greaterThan(rest.width + 2));
+    await g.up();
+    await t.pump();
+    expect((outline().topLeft - held.topLeft).distance, lessThan(.2));
+    expect((outline().bottomRight - held.bottomRight).distance, lessThan(.2));
+    await t.pumpAndSettle();
+    expect((outline().topLeft - rest.topLeft).distance, lessThan(.2));
+  });
+
   for (final group in [true, false]) {
     testWidgets('one held pointer enters a branch and executes its leaf once (group $group)', (t) async {
       final picked = <int?>[];

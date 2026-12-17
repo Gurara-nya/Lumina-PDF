@@ -64,6 +64,20 @@ abstract final class Motion {
       MediaQuery.maybeDisableAnimationsOf(context) ?? false;
 }
 
+/// The menu and its trigger share this clock. Their outlines coincide before
+/// the live trigger starts painting through the overlay.
+abstract final class MenuReturnMotion {
+  static const duration = Duration(milliseconds: 320);
+  static const travel = Cubic(.30, 0, .26, 1);
+  static const _docked = .74;
+  static const _buttonVisible = .92;
+  static const toButton = Interval(0, _docked, curve: travel);
+  static const revealButton = Interval(_docked, _buttonVisible, curve: Curves.easeInOut);
+  static const releaseGlyph = Interval(_buttonVisible, 1, curve: Curves.easeInOut);
+
+  static double progress(double raw, double start) => start <= 0 ? 1 : (1 - raw / start).clamp(0.0, 1.0);
+}
+
 /// A [Curve] sampled from a damped spring released from rest at 0 towards 1.
 ///
 /// The curve is normalised over [settleDuration] so that `transform(1) == 1`.

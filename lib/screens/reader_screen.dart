@@ -22,6 +22,7 @@ import '../design/tokens.dart';
 import '../models/annotation.dart';
 import '../models/document_session.dart';
 import '../models/preferences.dart';
+import '../models/translation.dart';
 import '../painting/annotation_painter.dart';
 import '../services/markdown_export.dart';
 import '../services/page_text_index.dart';
@@ -35,8 +36,11 @@ import '../widgets/reader/page_layer.dart';
 import '../widgets/reader/reader_chrome.dart';
 import '../widgets/reader/reader_panels.dart';
 import '../widgets/reader/text_actions.dart';
+import '../widgets/reader/translation_panel.dart';
+import '../widgets/translation_settings.dart';
 import '../widgets/reader/viewport_sizing.dart';
 import '../widgets/reader/page_navigation.dart';
+import '../widgets/reader/tool_dock.dart';
 
 /// The reader: PDF canvas with live annotation layers under floating glass.
 class ReaderScreen extends StatefulWidget {
@@ -121,6 +125,14 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   final PdfViewerController _viewer = PdfViewerController();
   late final PdfTextSearcher _searcher;
   final FocusNode _focus = FocusNode(debugLabel: 'reader');
+
+  /// pdfrx's own key handler (page and arrow keys, Ctrl+A, Ctrl+C). It only
+  /// hears keys while it has focus, which it otherwise gets from a click.
+  final FocusNode _pageFocus = FocusNode(debugLabel: 'reader page');
+
+  /// The pointer that last touched the page (a double click selects a word,
+  /// a double tap zooms).
+  PointerDeviceKind _lastPageKind = PointerDeviceKind.touch;
   PdfDocument? _document;
   DocumentTextCache? _text;
   Future<List<PdfOutlineNode>>? _outline;
@@ -159,6 +171,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   Offset? _handledPreviewTap;
   ({int pointer, Offset origin, Duration start, String id})? _pendingPreview;
   Timer? _autoSave;
+  Timer? _translateSoon;
   double? _lastTop;
   int _lastAutoSaveVersion = 0;
   String? _sessionPassword;
@@ -170,7 +183,13 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   /// What the reader shows depends on its own state, the preferences and the
   /// open tabs, but not on the library's statistics (which change as pages
   /// turn and marks are added).
-  late final Listenable _changes = Listenable.merge([_app.settings, _app.workspace, _c]);
+  late final Listenable _changes = Listenable.merge([
+    _app.settings,
+    _app.workspace,
+    _c,
+    _app.translation.open,
+    _app.translation.layout,
+  ]);
 
   @override
   void initState() {
@@ -198,8 +217,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         annotationCount: annotationCount,
       ),
     );
-    _searcher = PdfTextSearcher(_viewer);
+    _searcher = PdfTextSearcher(_viewer)..addListener(_onSearchChanged);
     _c.addListener(_onReaderChanged);
+    _app.settings.addListener(_onSettingsChanged);
     _viewer.addListener(_onViewerChanged);
     WidgetsBinding.instance.addObserver(this);
     _app.registerFlusher(_tab.id, _saveAll);
@@ -219,7 +239,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       unawaited(_flushToPdf());
       _setImmersive(false);
     }
-    if (!oldWidget.isActive && widget.isActive) _focus.requestFocus();
+    if (!oldWidget.isActive && widget.isActive) _focusPage();
     _revealRequested();
   }
 
@@ -244,6 +264,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       _c.selectedAnnotationId == null &&
       !_hasSelection &&
       _c.activeTool.isBrowse &&
+      !_c.toolsOpen &&
       !_c.panelOpen &&
       (ModalRoute.isCurrentOf(context) ?? true) &&
       !(ModalRoute.of(context)?.willHandlePopInternally ?? false);
@@ -283,14 +304,18 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _app.unregisterFlusher(_tab.id);
     _app.unregisterLiveBundle(_tab.id);
     _autoSave?.cancel();
+    _translateSoon?.cancel();
     _c.removeListener(_onReaderChanged);
+    _app.settings.removeListener(_onSettingsChanged);
     _loadingHint?.cancel();
     _previewDeadline?.cancel();
     _chromeIn.dispose();
     _paperIn.dispose();
     _viewer.removeListener(_onViewerChanged);
     _viewer.visibleRenderState.removeListener(_onFirstPaint);
-    _searcher.dispose();
+    _searcher
+      ..removeListener(_onSearchChanged)
+      ..dispose();
     _handleDrag.dispose();
     _pageTouched.dispose();
     _selectionPages.dispose();
@@ -299,12 +324,22 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     }
     _c.dispose();
     _focus.dispose();
+    _pageFocus.dispose();
     super.dispose();
   }
 
   // ------------------------------------------------------------- listeners
 
+  void _onSettingsChanged() {
+    final author = _app.prefs.effectiveAuthor;
+    if (_c.author != author) _c.setAuthor(author);
+  }
+
   void _onReaderChanged() {
+    // A drawing tool and a text selection do not mix: the selection goes.
+    if (!_c.activeTool.isBrowse && _hasSelection && _viewer.isReady) {
+      unawaited(_viewer.textSelectionDelegate.clearTextSelection());
+    }
     final v = _c.mutationVersion;
     if (_c.pdfDirty && _app.prefs.autoSaveToPdf && _c.canWrite && v != _lastAutoSaveVersion) {
       _lastAutoSaveVersion = v;
@@ -650,9 +685,28 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _c.selectAnnotation(a.id);
   }
 
+  /// Gives the keyboard to the page, unless something in the reader (the
+  /// search field) is being typed into.
+  void _focusPage() {
+    if (!mounted || !widget.isActive) return;
+    if (_typing) return;
+    if (_viewer.isReady) {
+      _pageFocus.requestFocus();
+    } else {
+      _focus.requestFocus();
+    }
+  }
+
+  /// Whether the keyboard is in a text field.
+  static bool get _typing {
+    final context = FocusManager.instance.primaryFocus?.context;
+    return context != null && (context.widget is EditableText || context.findAncestorWidgetOfExactType<EditableText>() != null);
+  }
+
   // Observe a short, stationary tap without claiming pdfrx's text selection,
   // scroll, or pinch recognizers. Its general tap waits for a possible double tap.
   void _pageDown(PointerDownEvent e) {
+    _lastPageKind = e.kind;
     _pagePointers.add(e.pointer);
     _lastPointer = e.position;
     _pageTouched.value = true;
@@ -717,9 +771,30 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       case PdfViewerGeneralTapType.secondaryTap:
         _showContextMenu(d.localPosition);
         return true;
+      case PdfViewerGeneralTapType.doubleTap:
+        if (_lastPageKind == PointerDeviceKind.touch) {
+          _toggleZoomAt(d.documentPosition);
+        } else {
+          unawaited(_viewer.textSelectionDelegate.selectWord(d.documentPosition));
+        }
+        return true;
       default:
         return false;
     }
+  }
+
+  /// A double tap zooms in around the tapped point, and back out to the
+  /// page width when already zoomed in.
+  void _toggleZoomAt(Offset doc) {
+    if (!_viewer.isReady || _viewer.layout.pageLayouts.isEmpty) return;
+    final hit = _viewer.getPdfPageHitTestResult(doc, useDocumentLayoutCoordinates: true);
+    final index = ((hit?.page.pageNumber ?? _viewer.pageNumber ?? _c.currentPage) - 1).clamp(0, _viewer.layout.pageLayouts.length - 1);
+    final page = _viewer.layout.pageLayouts[index];
+    final viewW = _viewer.visibleRect.width * _viewer.currentZoom;
+    if (page.width <= 0 || viewW <= 40) return;
+    final fit = ((viewW - 40) / page.width).clamp(0.25, 8.0);
+    final zoomedIn = _viewer.currentZoom > fit * 1.3;
+    _viewer.setZoom(zoomedIn ? Offset(page.center.dx, doc.dy) : doc, zoomedIn ? fit : (fit * 2.2).clamp(0.25, 8.0));
   }
 
   Future<void> _showContextMenu(Offset local) async {
@@ -734,6 +809,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         if (selected) ...[
           for (final a in TextAction.values) MenuItem(value: a.name, label: a.label, icon: a.icon),
           const MenuItem(value: 'copy', label: '复制文字', icon: Icons.copy_rounded, shortcut: 'Ctrl+C'),
+          const MenuItem(value: 'translate', label: '翻译', icon: Icons.translate_rounded, shortcut: 'Ctrl+T'),
           const MenuDivider(),
         ],
         MenuItem(
@@ -746,6 +822,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     if (!mounted || v == null) return;
     if (v == 'copy') {
       await _copySelection();
+    } else if (v == 'translate') {
+      _translateSelection();
     } else if (v == 'bookmark') {
       _c.toggleBookmark(_c.currentPage);
     } else {
@@ -782,9 +860,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       // A held handle hides the toolbar; its place is worked out on release.
       bounds = _draggingSelectionAnchor == null ? _selectionBounds(range) : _selectionDocRect;
       if (_c.selectedAnnotationId != null) _c.selectAnnotation(null);
+      if (_draggingSelectionAnchor == null && !_pointerSelecting && _pagePointers.isEmpty) _scheduleTranslation();
     } else {
       _draggingSelectionAnchor = null;
       _handleDrag.value = null;
+      _translateSoon?.cancel();
+      _selectionGone();
     }
     if (_hasSelection != has || bounds != _selectionDocRect) {
       setState(() {
@@ -793,6 +874,57 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       });
     }
   }
+
+  // ----------------------------------------------------------- translation
+
+  /// Translates the selection once it has settled: right away when asked
+  /// for, after a short pause when it happens by itself (划词即译).
+  void _scheduleTranslation({bool explicit = false}) {
+    final t = _app.translation;
+    if (!widget.isActive) return;
+    if (!explicit && !(t.settings.autoTranslate && t.hasKey)) return;
+    _translateSoon?.cancel();
+    _translateSoon = Timer(Duration(milliseconds: explicit ? 0 : 260), () async {
+      if (!mounted || !_viewer.isReady) return;
+      final selection = _viewer.textSelectionDelegate;
+      if (!selection.hasSelectedText) return;
+      if (!selection.isCopyAllowed) {
+        if (explicit) AppToast.show(context, '此文档不允许复制文字，无法翻译', kind: ToastKind.warning);
+        return;
+      }
+      final text = selection.selectedTextIfLoaded ?? await selection.getSelectedText();
+      if (!mounted || text.trim().isEmpty || !selection.hasSelectedText) return;
+      t.show();
+      t.translate(text);
+    });
+  }
+
+  void _translateSelection() {
+    final t = _app.translation;
+    if (!t.hasKey) t.show();
+    _scheduleTranslation(explicit: true);
+  }
+
+  /// Ctrl+T: translates the selection, or opens (pinned) or closes the window.
+  void _toggleTranslation() {
+    final t = _app.translation;
+    if (_hasSelection || liveTextSelection(_viewer) != null) {
+      _translateSelection();
+    } else if (t.open.value) {
+      t.hide();
+    } else {
+      if (!t.layout.value.stays) t.updateLayout((l) => l.copyWith(pinned: true));
+      t.show();
+    }
+  }
+
+  /// A window that follows the selection leaves with it.
+  void _selectionGone() {
+    final t = _app.translation;
+    if (widget.isActive && t.open.value && !t.layout.value.stays) t.hide();
+  }
+
+  Future<void> _setUpTranslation() => showTranslationSetup(context, _app.translation);
 
   /// Where the selection sits on the page, for its toolbar.
   Rect? _selectionBounds(PdfTextSelectionRange range) {
@@ -1245,7 +1377,32 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                 ),
           ],
         ),
+        MenuItem(
+          value: 'tools',
+          label: _c.toolsOpen ? '收起批注工具' : '批注工具',
+          icon: Icons.draw_outlined,
+          shortcut: context.isDesktop ? 'P' : null,
+        ),
         const MenuItem(value: 'appearance', label: '版式与护眼', icon: Icons.tune_rounded),
+        MenuBranch(
+          label: '翻译',
+          icon: Icons.translate_rounded,
+          entries: [
+            MenuItem(
+              value: 'translateWindow',
+              label: _app.translation.open.value ? '关闭翻译窗口' : '打开翻译窗口',
+              icon: Icons.picture_in_picture_alt_rounded,
+              shortcut: 'Ctrl+T',
+            ),
+            MenuItem(
+              value: 'translateAuto',
+              label: '划词即译',
+              icon: Icons.ads_click_rounded,
+              checked: _app.translation.settings.autoTranslate,
+            ),
+            const MenuItem(value: 'translateSetup', label: '翻译服务设置…', icon: Icons.settings_outlined),
+          ],
+        ),
         const MenuItem(value: 'share', label: '分享…', icon: Icons.ios_share_rounded),
         if (AppController.canRevealFiles)
           const MenuItem(value: 'reveal', label: '打开文件所在位置', icon: Icons.folder_open_outlined),
@@ -1298,6 +1455,18 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         _historyStep(true);
       case 'appearance':
         await _showAppearance(_paneContext);
+      case 'tools':
+        _toggleTools();
+      case 'translateWindow':
+        if (_app.translation.open.value) {
+          _app.translation.hide();
+        } else {
+          _toggleTranslation();
+        }
+      case 'translateAuto':
+        unawaited(_app.translation.updateSettings((s) => s.copyWith(autoTranslate: !s.autoTranslate)));
+      case 'translateSetup':
+        await _setUpTranslation();
       case 'undo':
         _c.undo();
       case 'redo':
@@ -1410,7 +1579,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
               ),
               SectionLabel(
                 '缩放适配',
-                trailing: StatusChip(label: '${(_c.zoom * 100).round()}%'),
+                trailing: ListenableBuilder(
+                  listenable: _viewer,
+                  builder: (context, _) => StatusChip(label: '${((_viewer.isReady ? _viewer.currentZoom : _c.zoom) * 100).round()}%'),
+                ),
               ),
               Row(
                 children: [
@@ -1516,9 +1688,13 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           const SizedBox(height: 12),
           for (final (k, v) in const [
             ('N / H / U / S', '给选中文字写批注、高亮、加下划线或删除线'),
+            ('V H U P M R N T E', '未选中文字时：浏览、高亮、下划线、钢笔、荧光笔、图形、便签、文字、橡皮'),
+            ('Ctrl + T', '翻译选中文字；未选中时打开或关闭翻译窗口'),
+            ('PageDown / 空格 / Home / End', '翻页、回到开头或末尾'),
+            ('双击', '鼠标选中一个词；触屏放大或复原'),
             ('Ctrl + S', '把批注写入 PDF'),
             ('Ctrl + Shift + M', '复制批注为 Markdown'),
-            ('Ctrl + F', '全文搜索'),
+            ('Ctrl + F / F3 / Shift + F3', '全文搜索 / 下一处 / 上一处'),
             ('Ctrl + G', '跳转到页码'),
             ('Alt + ← / →', '返回 / 前进到上次跳转的位置'),
             ('Ctrl + Z / Ctrl + Y', '撤销 / 重做'),
@@ -1527,7 +1703,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
             ('Ctrl + Shift + 2 / 3', '适应宽度 / 适应整页'),
             ('Delete', '删除选中的批注'),
             ('Ctrl + Tab / Ctrl + W', '切换 / 关闭文档'),
-            ('Esc', '取消选择、退出工具或搜索'),
+            ('Esc', '取消选择、退出工具、收起工具坞或关闭搜索'),
           ])
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 5),
@@ -1620,6 +1796,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       _viewer.textSelectionDelegate.clearTextSelection();
     } else if (!_c.activeTool.isBrowse) {
       _c.selectTool(AnnotationTool.browse);
+    } else if (_c.toolsOpen) {
+      _c.setToolsOpen(false);
     } else if (_c.panelOpen) {
       _c.closePanel();
     } else {
@@ -1651,12 +1829,59 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     if (target != null) unawaited(_openAnnotation(target));
   }
 
+  /// The reader's shortcuts, except those a text field being typed into needs
+  /// for itself (letters, Backspace, Delete, Ctrl+Z / Ctrl+Y).
+  KeyEventResult _onKey(FocusNode _, KeyEvent event) {
+    if (!widget.isActive || event is KeyUpEvent) return KeyEventResult.ignored;
+    final typing = _typing;
+    for (final MapEntry(key: activator, value: action) in _shortcuts.entries) {
+      if (!activator.accepts(event, HardwareKeyboard.instance)) continue;
+      if (typing && _editsText(activator)) return KeyEventResult.ignored;
+      action();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  static bool _editsText(ShortcutActivator activator) {
+    if (activator is! SingleActivator) return false;
+    final key = activator.trigger;
+    if (!activator.control && !activator.alt && !activator.meta) {
+      return key != LogicalKeyboardKey.escape && key != LogicalKeyboardKey.f1 && key != LogicalKeyboardKey.f3;
+    }
+    return activator.control && (key == LogicalKeyboardKey.keyZ || key == LogicalKeyboardKey.keyY);
+  }
+
+  /// F3 / Shift+F3: the next or previous match (or the search field).
+  void _searchStep(bool forward) {
+    if (!_c.searchActive || _searcher.matches.isEmpty) {
+      _c.focusSearch();
+      return;
+    }
+    unawaited(forward ? _searcher.goToNextMatch() : _searcher.goToPrevMatch());
+  }
+
+  int? _seenMatch;
+
+  /// Jumping to a match (from the field, its arrows, F3 or the results) can
+  /// be undone with Alt+←, as other jumps can.
+  void _onSearchChanged() {
+    final i = _searcher.currentIndex;
+    if (i == _seenMatch) return;
+    _seenMatch = i;
+    final matches = _searcher.matches;
+    if (i == null || i < 0 || i >= matches.length) return;
+    _history.record(_viewer.isReady ? (_viewer.pageNumber ?? _c.currentPage) : _c.currentPage, matches[i].pageNumber);
+  }
+
   Map<ShortcutActivator, VoidCallback> get _shortcuts => {
     const SingleActivator(LogicalKeyboardKey.keyO, control: true): () => _app.pickAndOpenPdf(),
     const SingleActivator(LogicalKeyboardKey.arrowLeft,alt:true): ()=>_historyStep(false),
     const SingleActivator(LogicalKeyboardKey.arrowRight,alt:true): ()=>_historyStep(true),
     const SingleActivator(LogicalKeyboardKey.keyG, control: true): _promptJump,
-    const SingleActivator(LogicalKeyboardKey.keyF, control: true): () => _c.setSearchActive(true),
+    const SingleActivator(LogicalKeyboardKey.keyF, control: true): _c.focusSearch,
+    const SingleActivator(LogicalKeyboardKey.f3): () => _searchStep(true),
+    const SingleActivator(LogicalKeyboardKey.f3, shift: true): () => _searchStep(false),
     const SingleActivator(LogicalKeyboardKey.keyS, control: true): _saveNow,
     const SingleActivator(LogicalKeyboardKey.keyM, control: true, shift: true): _copyMarkdown,
     const SingleActivator(LogicalKeyboardKey.keyZ, control: true): _c.undo,
@@ -1673,6 +1898,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     const SingleActivator(LogicalKeyboardKey.tab, control: true): () => _app.cycleTab(1),
     const SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true): () => _app.cycleTab(-1),
     const SingleActivator(LogicalKeyboardKey.f1): _showShortcuts,
+    const SingleActivator(LogicalKeyboardKey.keyT, control: true): _toggleTranslation,
     const SingleActivator(LogicalKeyboardKey.escape): _handleBack,
     const SingleActivator(LogicalKeyboardKey.delete): () {
       final a = _c.selectedAnnotation;
@@ -1687,8 +1913,37 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       const SingleActivator(LogicalKeyboardKey.keyH): () => _applyTextAction(TextAction.highlight),
       const SingleActivator(LogicalKeyboardKey.keyU): () => _applyTextAction(TextAction.underline),
       const SingleActivator(LogicalKeyboardKey.keyS): () => _applyTextAction(TextAction.strike),
+    } else ...{
+      // Tools, as the F1 sheet lists them.
+      const SingleActivator(LogicalKeyboardKey.keyV): () => _c.pickTool(AnnotationTool.browse),
+      const SingleActivator(LogicalKeyboardKey.keyH): () => _c.pickTool(AnnotationTool.highlight),
+      const SingleActivator(LogicalKeyboardKey.keyU): () => _c.pickTool(AnnotationTool.underline),
+      const SingleActivator(LogicalKeyboardKey.keyP): () => _c.pickTool(AnnotationTool.pen),
+      const SingleActivator(LogicalKeyboardKey.keyM): () => _c.pickTool(AnnotationTool.marker),
+      const SingleActivator(LogicalKeyboardKey.keyR): () => _c.pickTool(AnnotationTool.shape),
+      const SingleActivator(LogicalKeyboardKey.keyN): () => _c.pickTool(AnnotationTool.stickyNote),
+      const SingleActivator(LogicalKeyboardKey.keyT): () => _c.pickTool(AnnotationTool.textBox),
+      const SingleActivator(LogicalKeyboardKey.keyE): () => _c.pickTool(AnnotationTool.eraser),
     },
   };
+
+  void _toggleTools() => _c.setToolsOpen(!_c.toolsOpen);
+
+  void _clearPage() {
+    final page = _c.currentPage;
+    final removed = _c.clearPageAnnotations(page);
+    if (removed == 0) {
+      AppToast.show(context, '本页没有批注');
+      return;
+    }
+    AppToast.show(
+      context,
+      '已清除第 $page 页的 $removed 条批注',
+      icon: Icons.layers_clear_outlined,
+      actionLabel: '撤销',
+      onAction: _c.undo,
+    );
+  }
 
   // ------------------------------------------------------------------ build
 
@@ -1701,8 +1956,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         // only the one on screen answers back.
         if (!popped && widget.isActive) _handleBack();
       },
-      child: CallbackShortcuts(
-        bindings: widget.isActive ? _shortcuts : const {},
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onKeyEvent: _onKey,
         child: Focus(
           focusNode: _focus,
           autofocus: widget.isActive,
@@ -1756,9 +2013,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     final hud = _c.hudVisible;
     final bar = context.barButtonSize;
     final topClear = pad.top + bar + 24;
-    final bottomClear = pad.bottom + 20.0;
+
     final panelOpen = !compact && layout.companion == null && _c.panelOpen;
     const panelW = 328.0;
+    final paneSize = MediaQuery.sizeOf(context);
+    final tr = _translationFrame(paneSize, pad, compact: compact, panelOpen: panelOpen, panelW: panelW, topClear: topClear);
+    final bottomClear = pad.bottom + 20.0 + (_c.toolsOpen ? kToolDockClearance : 0) + tr.cover.bottom;
 
     final entrance = widget.paperEntrance;
     final localOrigin = widget.launchRect?.shift(-layout.primary.topLeft);
@@ -1775,9 +2035,16 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                   // Canvas
                   SpringBuilder(
                     key: const ValueKey('reader-viewport-motion'),
-                    value: panelOpen ? panelW + 20 : 0,
+                    value: (panelOpen ? panelW + 20 : 0) + tr.reserve.left,
                     spring: Motion.surface,
-                    builder: (context, left, child) => Positioned(left: left, right: 0, top: 0, bottom: 0, child: child!),
+                    builder: (context, left, child) => SpringBuilder(
+                      key: const ValueKey('reader-viewport-dock-motion'),
+                      value: tr.reserve.right,
+                      spring: Motion.surface,
+                      builder: (context, right, child) =>
+                          Positioned(left: left, right: right, top: 0, bottom: 0, child: child!),
+                      child: child,
+                    ),
                     child: RepaintBoundary(child: _viewerFor(canvas, topClear, bottomClear, mode)),
                   ),
                   if (_tab.status == TabStatus.ready && _tab.renderPath != null)
@@ -1884,6 +2151,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                   onJumpPage: _promptJump,
                   onMore: _showMoreMenu,
                   onDocuments: _showDocumentsMenu,
+                  onToggleTools: _toggleTools,
                   openCount: _app.openTabs.length,
                   backLabel: '返回$_shellName',
                 ),
@@ -1893,7 +2161,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           // Page scrubber (desktop)
           if (!compact && _viewer.isReady && _c.pageCount > 1)
             Positioned(
-              right: 14,
+              right: 14 + tr.reserve.right,
               top: topClear + 16,
               bottom: bottomClear,
               width: 210,
@@ -1916,7 +2184,52 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                 ),
               ),
             ),
-          ..._buildFloatingPills(context),
+          // Annotation tools, when asked for.
+          SpringBuilder(
+            key: const ValueKey('reader-tools-motion'),
+            value: _c.toolsOpen && hud ? 1 : 0,
+            spring: Motion.spatial,
+            builder: (context, t, child) => !_c.toolsOpen && t < .002
+                ? const SizedBox.shrink()
+                : Positioned(
+                    left: 12 + pad.left + (panelOpen ? panelW + 20 : 0) + tr.reserve.left,
+                    right: 12 + pad.right + tr.reserve.right,
+                    bottom: math.max(pad.bottom + 14, tr.cover.bottom + 8) - (1 - t) * (kToolDockClearance + 24),
+                    child: IgnorePointer(
+                      ignoring: !_c.toolsOpen || t < .6,
+                      child: Opacity(
+                        opacity: t.clamp(0.0, 1.0),
+                        child: Transform.scale(scale: .9 + .1 * t, alignment: Alignment.bottomCenter, child: child),
+                      ),
+                    ),
+                  ),
+            child: Center(
+              heightFactor: 1,
+              child: ToolDock(controller: _c, compact: compact, onClearPage: _clearPage),
+            ),
+          ),
+          if (widget.isActive)
+            Positioned.fill(
+              child: FadeTransition(
+                opacity: _chromeIn,
+                child: TranslationOverlay(
+                  key: const ValueKey('reader-translation'),
+                  controller: _app.translation,
+                  area: tr.area,
+                  dockBounds: tr.dockBounds,
+                  compact: compact,
+                  onSetup: _setUpTranslation,
+                  anchor: _selectionInPane,
+                  anchorKey: _selectionDocRect,
+                  anchorChanges: _viewer,
+                  onCopied: (message) => AppToast.show(context, message, kind: ToastKind.success),
+                ),
+              ),
+            ),
+          ..._buildFloatingPills(
+            context,
+            tr.reserve.copyWith(bottom: tr.cover.bottom + (_c.toolsOpen ? pad.bottom + kToolDockClearance : 0)),
+          ),
         ],
         Positioned.fill(
           child: IgnorePointer(
@@ -1934,6 +2247,66 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   }
 
   void _handleBackButton() => _leave();
+
+  /// Where the translation window may float and dock in this pane, and the
+  /// room a docked window takes from the page.
+  ({Rect area, Rect dockBounds, EdgeInsets reserve, EdgeInsets cover}) _translationFrame(
+    Size pane,
+    EdgeInsets pad, {
+    required bool compact,
+    required bool panelOpen,
+    required double panelW,
+    required double topClear,
+  }) {
+    final t = _app.translation;
+    final navRight = panelOpen ? 14 + panelW : 0.0;
+    final dockBounds = compact
+        ? Rect.fromLTRB(10 + pad.left, topClear, pane.width - 10 - pad.right, pane.height - 10 - pad.bottom)
+        : Rect.fromLTRB(
+            math.max(14 + pad.left, navRight + 14),
+            topClear,
+            pane.width - 14 - pad.right,
+            pane.height - 16 - pad.bottom,
+          );
+    final ime = MediaQuery.viewInsetsOf(context).bottom;
+    final area = Rect.fromLTRB(
+      panelOpen ? navRight + 12 : 8 + pad.left,
+      pad.top + context.barButtonSize + 18,
+      // Clear of the page scrubber on wide windows.
+      pane.width - pad.right - (compact ? 8 : 66),
+      pane.height - math.max(pad.bottom + (_c.toolsOpen ? kToolDockClearance : 0), ime) - 8,
+    );
+    var reserve = EdgeInsets.zero, cover = EdgeInsets.zero;
+    final layout = t.layout.value;
+    final dock = TranslationOverlay.effectiveDock(layout.dock, compact: compact);
+    if (t.open.value && dock.docked && _tab.status == TabStatus.ready) {
+      final rect = TranslationOverlay.dockRect(dock, dockBounds, layout.dockExtent);
+      reserve = switch (dock) {
+        TranslationDock.right => EdgeInsets.only(right: pane.width - rect.left + 6),
+        TranslationDock.left => EdgeInsets.only(left: rect.right + 6 - (panelOpen ? panelW + 20 : 0)),
+        _ => EdgeInsets.zero,
+      };
+      // A shorter viewport would make the reader fit the whole page into it
+      // and shrink the text; under a bottom dock the page keeps its width and
+      // simply scrolls clear of it.
+      if (dock == TranslationDock.bottom) cover = EdgeInsets.only(bottom: pane.height - rect.top + 6);
+    }
+    return (area: area, dockBounds: dockBounds, reserve: reserve, cover: cover);
+  }
+
+  /// The selection in this pane's coordinates, for a translation window that
+  /// follows it.
+  Rect? _selectionInPane() {
+    final selection = _selectionDocRect;
+    final pane = _primaryKey.currentContext?.findRenderObject() as RenderBox?;
+    if (selection == null || !_hasSelection || !_viewer.isReady || pane == null || !pane.hasSize) return null;
+    final origin = _viewer.localToGlobal(Offset.zero);
+    if (origin == null) return null;
+    return Rect.fromPoints(
+      _viewer.documentToLocal(selection.topLeft),
+      _viewer.documentToLocal(selection.bottomRight),
+    ).shift(pane.globalToLocal(origin));
+  }
 
   Widget _buildStatusOverlay() {
     if (_tab.status == TabStatus.failed) {
@@ -2027,6 +2400,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           offset: const Offset(0, 8),
         ),
         interactionDelegateProvider: const PdfViewerScrollInteractionDelegateProviderPhysics(),
+        keyHandlerParams: PdfViewerKeyHandlerParams(focusNode: _pageFocus),
         scrollByMouseWheel: 0.2 * _app.prefs.mouseScrollSpeed,
         textSelectionParams: PdfTextSelectionParams(
           enabled: browse,
@@ -2080,6 +2454,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
             controller.goToPage(pageNumber: _tab.initialPage);
           }
           if (mounted) setState(() {});
+          if (widget.isActive && (_focus.hasPrimaryFocus || !_focus.hasFocus)) _focusPage();
           _revealRequested();
           if (kDemo.isNotEmpty) _runDemo();
         },
@@ -2186,7 +2561,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     return Rect.fromPoints(a, b);
   }
 
-  List<Widget> _buildFloatingPills(BuildContext context) {
+  List<Widget> _buildFloatingPills(BuildContext context, EdgeInsets docked) {
     final selected = _c.selectedAnnotation;
     final selection = _selectionDocRect;
     final wantsSelectionPill =
@@ -2199,6 +2574,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                 key: const ValueKey('selection-pill'),
                 onAction: _applyTextAction,
                 onCopy: _copySelection,
+                onTranslate: _translateSelection,
               )
             : AnnotationPreview(
                 key: ValueKey(selected.id),
@@ -2237,8 +2613,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                 area = Rect.fromLTRB(
                   math.max(offset.dx, padding.left) + 8,
                   padding.top + (_c.hudVisible ? context.barButtonSize + 16 : 8),
-                  pane.size.width - padding.right - 8,
-                  pane.size.height - math.max(padding.bottom, ime.bottom) - 8,
+                  pane.size.width - padding.right - 8 - docked.right,
+                  pane.size.height - math.max(docked.bottom > 0 ? docked.bottom : padding.bottom, ime.bottom) - 8,
                 );
               }
             }
@@ -2248,7 +2624,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
               contentKey: selected?.id ?? (wantsSelectionPill ? 'selection-pill' : null),
               anchor: anchor,
               area: area,
-              maxWidth: selected == null ? 336 : 310,
+              maxWidth: selected == null ? 372 : 310,
               child: child,
             );
           },
