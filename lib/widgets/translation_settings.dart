@@ -251,7 +251,7 @@ class _SetupFormState extends State<_SetupForm> {
               _proxyMode == TranslationProxyMode.direct
                   ? '不经过代理，直接连接接口地址。'
                   : _systemProxy == null
-                  ? '未检测到系统代理，将直接连接。${Platform.isWindows ? '开启 Clash 等工具的「系统代理」后会自动使用。' : ''}'
+                  ? '未检测到系统代理，将直接连接。${(Platform.isWindows || Platform.isMacOS) ? '开启 Clash 等工具的「系统代理」后会自动使用。' : ''}'
                   : '正在使用系统代理 $_systemProxy',
               style: context.text.bodySmall,
             ),
@@ -325,7 +325,7 @@ class TranslationSettingsSection extends StatelessWidget {
           dividerIndent: 68,
           footer:
               '划词翻译使用你自己的 OpenAI API Key（或兼容服务），选中的文字会发送给该服务。'
-              'Key 只保存在本机${Platform.isWindows ? '，并由 Windows 加密' : ''}，不会写入偏好设置或备份。',
+              'Key 只保存在本机${Platform.isWindows ? '，并由 Windows 加密' : (Platform.isMacOS ? '（仅当前用户可读）' : '')}，不会写入偏好设置或备份。',
           children: [
             GroupRow(
               key: const ValueKey('translation-service-row'),

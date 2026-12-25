@@ -4,8 +4,9 @@ import 'package:flutter/services.dart';
 
 import '../state/app_controller.dart';
 
-/// Opens PDFs handed to the app by the OS: command-line arguments and window
-/// file drops on Windows, and view/share intents on Android.
+/// Opens PDFs handed to the app by the OS: command-line arguments, Finder /
+/// Explorer "Open With", window file drops on Windows and macOS, and
+/// view/share intents on Android.
 abstract final class ExternalFiles {
   static const _channel = MethodChannel('lumina/open_file');
 
@@ -19,7 +20,7 @@ abstract final class ExternalFiles {
     if (startupPdfs.isNotEmpty) {
       await app.openExternalPaths(startupPdfs);
     }
-    if (!Platform.isAndroid && !Platform.isWindows) return;
+    if (!Platform.isAndroid && !Platform.isWindows && !Platform.isMacOS) return;
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'openFile') {
         if (call.arguments is String) {

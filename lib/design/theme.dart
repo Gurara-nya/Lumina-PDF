@@ -44,7 +44,7 @@ ThemeData buildLuminaTheme({
   );
 
   final buttonText = TypeRamp.subheadline.copyWith(fontWeight: FontWeight.w600, fontFamily: fontFamily, fontFamilyFallback: fallback);
-  final buttonHeight = Platform.isWindows ? 38.0 : 44.0;
+  final buttonHeight = (Platform.isWindows || Platform.isMacOS || Platform.isLinux) ? 38.0 : 44.0;
 
   WidgetStateProperty<Color?> overlay(Color c) => WidgetStateProperty.resolveWith((states) {
     if (states.contains(WidgetState.pressed)) return c.withValues(alpha: 0.10);

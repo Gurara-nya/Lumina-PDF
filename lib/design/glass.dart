@@ -771,6 +771,8 @@ class _RenderLiquidGlass extends RenderProxyBox {
   ui.FragmentShader? _shader;
   Path? _path;
   Size? _pathSize;
+  Path? _shadowClip;
+  (Path, Rect, double, double)? _shadowClipKey;
   final _clipPathHandle = LayerHandle<ClipPathLayer>();
   final _clipRseHandle = LayerHandle<ClipRSuperellipseLayer>();
   final _paneHandle = LayerHandle<_GlassPaneLayer>();
@@ -780,6 +782,8 @@ class _RenderLiquidGlass extends RenderProxyBox {
     final compositingChanged = value.enabled != _config.enabled;
     if (value.radius != _config.radius || value.superellipse != _config.superellipse || value.pull != _config.pull) {
       _path = null;
+      _shadowClip = null;
+      _shadowClipKey = null;
     }
     if (!value.refraction && _shader != null) {
       _shader!.dispose();
@@ -794,6 +798,8 @@ class _RenderLiquidGlass extends RenderProxyBox {
     if (value == _goo) return;
     _goo = value;
     _path = null;
+    _shadowClip = null;
+    _shadowClipKey = null;
     markNeedsPaint();
   }
 
@@ -801,6 +807,8 @@ class _RenderLiquidGlass extends RenderProxyBox {
     if (identical(value, _customPath)) return;
     _customPath = value;
     _path = null;
+    _shadowClip = null;
+    _shadowClipKey = null;
     markNeedsPaint();
   }
 
@@ -1008,6 +1016,13 @@ class _RenderLiquidGlass extends RenderProxyBox {
       final pills = _customPath != null ? customPills! : (_goo?.pills ?? [GlassPill(_paneRect, c.radius)]);
       final blends = _customPath != null ? _customBlends : _goo?.blends;
       final shortest = pills.map((p) => p.rect.shortestSide).reduce(math.min);
+      final bevel = math.min(shortest * 0.45, 20.0);
+      Rect inner = Rect.zero;
+      if (pills.length == 1) {
+        final r = pills.first.effectiveRadius;
+        final candidate = pills.first.rect.deflate(0.30 * r + bevel + 1.0);
+        if (candidate.width > 0 && candidate.height > 0) inner = candidate;
+      }
       final parameters = <double>[
         m[0] * scale / w,
         m[4] * scale / w,
@@ -1038,13 +1053,17 @@ class _RenderLiquidGlass extends RenderProxyBox {
         for (var i = 0; i < GooShape.maxPills; i++) (blends != null && i < blends.length) ? blends[i] : 0,
         pills.length.toDouble(),
         math.min(9.0, shortest * 0.2) * c.lens,
-        math.min(shortest * 0.45, 20.0),
+        bevel,
         0.12,
         c.saturation,
         c.magnify,
         c.lensBrightness,
         kLiquidGlassDebugMode.toDouble(),
         c.legibility,
+        inner.left,
+        inner.top,
+        inner.right,
+        inner.bottom,
       ];
       for (var i = 0; i < parameters.length; i++) {
         shader.setFloat(i, parameters[i]);
@@ -1091,12 +1110,21 @@ class _RenderLiquidGlass extends RenderProxyBox {
     final (:alpha, :blur, :dy) = _config.shadow;
     canvas.save();
     canvas.translate(offset.dx, offset.dy);
-    // Shadows only outside the glass so they never muddy the body.
-    final outside = Path()
-      ..fillType = PathFillType.evenOdd
-      ..addRect(bounds.inflate(blur * 3 + dy + 4))
-      ..addPath(path, Offset.zero);
-    canvas.clipPath(outside);
+    if (_config.enabled) {
+      // Shadows only outside translucent glass so they never muddy the body;
+      // reuse the cached even-odd clip path across hover/glow frames.
+      final key = (path, bounds, blur, dy);
+      var outside = _shadowClip;
+      if (outside == null || _shadowClipKey != key) {
+        outside = Path()
+          ..fillType = PathFillType.evenOdd
+          ..addRect(bounds.inflate(blur * 3 + dy + 4))
+          ..addPath(path, Offset.zero);
+        _shadowClip = outside;
+        _shadowClipKey = key;
+      }
+      canvas.clipPath(outside);
+    }
     canvas.translate(0, dy);
     _drawShape(
       canvas,

@@ -1,0 +1,143 @@
+name: Build macOS Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.50.1'
+
+jobs:
+  macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            xcode_arch: arm64
+            impeller: 'true'
+          - arch: x64
+            xcode_arch: x86_64
+            impeller: 'false'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        shell: bash
+        run: |
+          latest_xcode=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [[ -n "$latest_xcode" ]]; then
+            sudo xcode-select -s "$latest_xcode"
+          fi
+          xcodebuild -version
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install dependencies and analyze
+        shell: bash
+        run: |
+          flutter config --enable-macos-desktop
+          flutter config --no-enable-macos-arm64-only || true
+          flutter --version
+          flutter pub get
+          flutter analyze --no-pub
+
+      - name: Disable Impeller on Intel macOS
+        if: matrix.impeller == 'false'
+        shell: bash
+        run: |
+          plutil -replace FLTEnableImpeller -bool NO macos/Runner/Info.plist
+          plutil -p macos/Runner/Info.plist | grep FLTEnableImpeller
+
+      - name: Build macOS (${{ matrix.xcode_arch }})
+        shell: bash
+        env:
+          FLUTTER_XCODE_ARCHS: ${{ matrix.xcode_arch }}
+          FLUTTER_MACOS_ARM64_ONLY: 'false'
+        run: |
+          flutter build macos --release
+
+      - name: Verify architecture slices and package DMG
+        shell: bash
+        env:
+          ARCH_LABEL: ${{ matrix.arch }}
+          EXPECTED_SLICE: ${{ matrix.xcode_arch }}
+        run: |
+          set -euo pipefail
+          VERSION=$(awk -F': ' '/^version:/{split($2,a,"+"); print a[1]}' pubspec.yaml | tr -d '\r ')
+          APP_SRC="build/macos/Build/Products/Release/Lumina PDF.app"
+          if [[ ! -d "$APP_SRC" ]]; then
+            echo "Expected app bundle not found at $APP_SRC" >&2
+            ls -la build/macos/Build/Products/Release >&2 || true
+            exit 1
+          fi
+
+          MAIN_BIN="$APP_SRC/Contents/MacOS/Lumina PDF"
+          FOUND_ARCHS=$(lipo -archs "$MAIN_BIN" | xargs)
+          echo "Main executable architectures: $FOUND_ARCHS"
+          if [[ "$FOUND_ARCHS" != "$EXPECTED_SLICE" ]]; then
+            echo "Expected main binary slice '$EXPECTED_SLICE', got '$FOUND_ARCHS'" >&2
+            exit 1
+          fi
+
+          # Verify bundled native code-asset frameworks/dylibs (e.g. pdfium_dart / pdfrx_pdfium_gate)
+          while IFS= read -r -d '' bin; do
+            if file "$bin" | grep -q "Mach-O"; then
+              bin_archs=$(lipo -archs "$bin" | xargs)
+              echo "Checked Mach-O $(basename "$bin"): $bin_archs"
+              if [[ " $bin_archs " != *" $EXPECTED_SLICE "* ]]; then
+                echo "Binary $bin ($bin_archs) is missing slice $EXPECTED_SLICE" >&2
+                exit 1
+              fi
+            fi
+          done < <(find "$APP_SRC/Contents/Frameworks" -type f -print0)
+
+          STAGE="$RUNNER_TEMP/dmg_stage_${ARCH_LABEL}"
+          rm -rf "$STAGE" dist
+          mkdir -p "$STAGE" dist
+
+          cp -RH "$APP_SRC" "$STAGE/Lumina PDF.app"
+          cp LICENSE "$STAGE/LICENSE"
+          ln -s /Applications "$STAGE/Applications"
+
+          # Ad-hoc sign deep bundle + outer entitlements so Gatekeeper / Apple Silicon Mach-O pages validate cleanly
+          codesign --force --deep --sign - "$STAGE/Lumina PDF.app"
+          codesign --force --sign - --entitlements macos/Runner/Release.entitlements "$STAGE/Lumina PDF.app"
+          codesign --verify --deep --strict --verbose=2 "$STAGE/Lumina PDF.app"
+
+          DMG_NAME="Lumina-PDF-${VERSION}-macOS-${ARCH_LABEL}.dmg"
+          hdiutil create \
+            -volname "Lumina PDF" \
+            -srcfolder "$STAGE" \
+            -ov \
+            -format UDZO \
+            "dist/$DMG_NAME"
+          hdiutil verify "dist/$DMG_NAME"
+          shasum -a 256 "dist/$DMG_NAME"
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*.dmg
+          if-no-files-found: error

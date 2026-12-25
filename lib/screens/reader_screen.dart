@@ -17,6 +17,7 @@ import '../design/fold_layout.dart';
 import '../design/motion.dart';
 import '../design/overlays.dart';
 import '../design/shapes.dart';
+import '../design/shortcuts.dart';
 import '../design/surface.dart';
 import '../design/tokens.dart';
 import '../models/annotation.dart';
@@ -460,7 +461,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       dialogTitle: '导出批注 Markdown',
     );
     if (!mounted || path == null) return;
-    AppToast.show(context, '已导出 Markdown', kind: ToastKind.success, actionLabel: Platform.isWindows ? '显示' : null, onAction: () => _app.revealInFolder(path));
+    AppToast.show(context, '已导出 Markdown', kind: ToastKind.success, actionLabel: AppController.canRevealFiles ? '显示' : null, onAction: () => _app.revealInFolder(path));
   }
 
   /// Shares the PDF as Lumina shows it: the file itself once the marks are
@@ -522,7 +523,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         context,
         forAi ? '已导出：批注写入页面，并在末尾附批注索引页' : '已导出带标准批注的 PDF',
         kind: ToastKind.success,
-        actionLabel: Platform.isWindows ? '显示' : null,
+        actionLabel: AppController.canRevealFiles ? '显示' : null,
         onAction: () => _app.revealInFolder(path),
       );
     } catch (e) {
@@ -585,7 +586,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           context,
           '已导出图片版 PDF',
           kind: ToastKind.success,
-          actionLabel: Platform.isWindows ? '显示' : null,
+          actionLabel: AppController.canRevealFiles ? '显示' : null,
           onAction: () => _app.revealInFolder(path),
         );
       }
@@ -808,8 +809,18 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       entries: [
         if (selected) ...[
           for (final a in TextAction.values) MenuItem(value: a.name, label: a.label, icon: a.icon),
-          const MenuItem(value: 'copy', label: '复制文字', icon: Icons.copy_rounded, shortcut: 'Ctrl+C'),
-          const MenuItem(value: 'translate', label: '翻译', icon: Icons.translate_rounded, shortcut: 'Ctrl+T'),
+          MenuItem(
+            value: 'copy',
+            label: '复制文字',
+            icon: Icons.copy_rounded,
+            shortcut: AppShortcuts.label(context, 'C'),
+          ),
+          MenuItem(
+            value: 'translate',
+            label: '翻译',
+            icon: Icons.translate_rounded,
+            shortcut: AppShortcuts.label(context, 'T'),
+          ),
           const MenuDivider(),
         ],
         MenuItem(
@@ -1224,8 +1235,14 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   // ---------------------------------------------------------------- menus
 
-  List<MenuEntry<String>> get _exports => [
-    if (_c.canWrite) MenuItem(value: 'save', label: '写入当前 PDF', icon: Icons.save_alt_rounded, shortcut: 'Ctrl+S'),
+  List<MenuEntry<String>> _exports(BuildContext context) => [
+    if (_c.canWrite)
+      MenuItem(
+        value: 'save',
+        label: '写入当前 PDF',
+        icon: Icons.save_alt_rounded,
+        shortcut: AppShortcuts.label(context, 'S'),
+      ),
     if (!_tab.embedded.encrypted) ...[
       const MenuItem(value: 'copy_pdf', label: '另存为带批注 PDF…', icon: Icons.picture_as_pdf_outlined),
       const MenuItem(value: 'ai', label: '导出给 AI…', icon: Icons.smart_toy_outlined),
@@ -1361,10 +1378,25 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           icon: Icons.view_sidebar_outlined,
           entries: [
             const MenuItem(value: 'navigation', label: '页面 · 目录 · 批注', icon: Icons.view_sidebar_outlined),
-            const MenuItem(value: 'jump', label: '跳转到页面…', icon: Icons.numbers_rounded, shortcut: 'Ctrl+G'),
+            MenuItem(
+              value: 'jump',
+              label: '跳转到页面…',
+              icon: Icons.numbers_rounded,
+              shortcut: AppShortcuts.label(anchor, 'G'),
+            ),
             const MenuDivider(),
-            const MenuItem(value: 'fitWidth', label: '适应宽度', icon: Icons.fit_screen_outlined, shortcut: 'Ctrl+Shift+2'),
-            const MenuItem(value: 'fitPage', label: '适应整页', icon: Icons.crop_free_rounded, shortcut: 'Ctrl+Shift+3'),
+            MenuItem(
+              value: 'fitWidth',
+              label: '适应宽度',
+              icon: Icons.fit_screen_outlined,
+              shortcut: AppShortcuts.label(anchor, '2', shift: true),
+            ),
+            MenuItem(
+              value: 'fitPage',
+              label: '适应整页',
+              icon: Icons.crop_free_rounded,
+              shortcut: AppShortcuts.label(anchor, '3', shift: true),
+            ),
             if (_history.canBack) const MenuItem(value: 'historyBack', label: '返回上一处', icon: Icons.undo_rounded),
             if (_history.canForward) const MenuItem(value: 'historyForward', label: '前进到下一处', icon: Icons.redo_rounded),
             if (_app.openTabs.length > 1)
@@ -1392,7 +1424,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
               value: 'translateWindow',
               label: _app.translation.open.value ? '关闭翻译窗口' : '打开翻译窗口',
               icon: Icons.picture_in_picture_alt_rounded,
-              shortcut: 'Ctrl+T',
+              shortcut: AppShortcuts.label(anchor, 'T'),
             ),
             MenuItem(
               value: 'translateAuto',
@@ -1406,7 +1438,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
         const MenuItem(value: 'share', label: '分享…', icon: Icons.ios_share_rounded),
         if (AppController.canRevealFiles)
           const MenuItem(value: 'reveal', label: '打开文件所在位置', icon: Icons.folder_open_outlined),
-        MenuBranch(label: '导出与分享', icon: Icons.file_download_outlined, entries: _exports),
+        MenuBranch(label: '导出与分享', icon: Icons.file_download_outlined, entries: _exports(anchor)),
         if (_c.canUndo || _c.canRedo)
           MenuBranch(
             label: '批注历史',
@@ -1425,7 +1457,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
               const MenuItem(value: 'keys', label: '键盘快捷键', icon: Icons.keyboard_outlined, shortcut: 'F1'),
             if (_c.canWrite && (_tab.embedded.hash != null || _c.syncState == PdfSyncState.synced))
               const MenuItem(value: 'detach', label: '从文件移除 Lumina 批注…', icon: Icons.restore_rounded),
-            const MenuItem(value: 'close', label: '关闭文档', icon: Icons.close_rounded, shortcut: 'Ctrl+W'),
+            MenuItem(
+              value: 'close',
+              label: '关闭文档',
+              icon: Icons.close_rounded,
+              shortcut: AppShortcuts.label(anchor, 'W'),
+            ),
           ],
         ),
       ],
@@ -1517,7 +1554,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
             checked: t.id == _tab.id,
           ),
         const MenuDivider(),
-        const MenuItem(value: 'open', label: '打开其他 PDF…', icon: Icons.add_rounded, shortcut: 'Ctrl+O'),
+        MenuItem(
+          value: 'open',
+          label: '打开其他 PDF…',
+          icon: Icons.add_rounded,
+          shortcut: AppShortcuts.label(anchor, 'O'),
+        ),
         MenuItem(value: 'library', label: '回到$_shellName', icon: Icons.auto_stories_outlined),
         if (tabs.length > 1) const MenuItem(value: 'others', label: '关闭其他文档', icon: Icons.layers_clear_outlined),
       ],
@@ -1678,47 +1720,61 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   Future<void> _showShortcuts() => showGlassDialog<void>(
     context: context,
     maxWidth: 520,
-    builder: (context) => Padding(
-      padding: const EdgeInsets.all(22),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text('键盘快捷键', style: context.text.titleLarge?.copyWith(fontWeight: FontWeight.w700)),
-          const SizedBox(height: 12),
-          for (final (k, v) in const [
-            ('N / H / U / S', '给选中文字写批注、高亮、加下划线或删除线'),
-            ('V H U P M R N T E', '未选中文字时：浏览、高亮、下划线、钢笔、荧光笔、图形、便签、文字、橡皮'),
-            ('Ctrl + T', '翻译选中文字；未选中时打开或关闭翻译窗口'),
-            ('PageDown / 空格 / Home / End', '翻页、回到开头或末尾'),
-            ('双击', '鼠标选中一个词；触屏放大或复原'),
-            ('Ctrl + S', '把批注写入 PDF'),
-            ('Ctrl + Shift + M', '复制批注为 Markdown'),
-            ('Ctrl + F / F3 / Shift + F3', '全文搜索 / 下一处 / 上一处'),
-            ('Ctrl + G', '跳转到页码'),
-            ('Alt + ← / →', '返回 / 前进到上次跳转的位置'),
-            ('Ctrl + Z / Ctrl + Y', '撤销 / 重做'),
-            ('Ctrl + B', '书签'),
-            ('Ctrl + = / - / 0', '放大 / 缩小 / 重置为 100%'),
-            ('Ctrl + Shift + 2 / 3', '适应宽度 / 适应整页'),
-            ('Delete', '删除选中的批注'),
-            ('Ctrl + Tab / Ctrl + W', '切换 / 关闭文档'),
-            ('Esc', '取消选择、退出工具、收起工具坞或关闭搜索'),
-          ])
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 5),
-              child: Row(
-                children: [
-                  SizedBox(width: 190, child: Text(k, style: context.text.labelLarge?.copyWith(fontFamily: 'Consolas'))),
-                  Expanded(child: Text(v, style: context.text.bodyMedium)),
-                ],
+    builder: (context) {
+      final apple = AppShortcuts.isApple(context);
+      String mod(String k, {bool shift = false}) => AppShortcuts.label(context, k, shift: shift, spaced: true);
+      final rows = [
+        ('N / H / U / S', '给选中文字写批注、高亮、加下划线或删除线'),
+        ('V H U P M R N T E', '未选中文字时：浏览、高亮、下划线、钢笔、荧光笔、图形、便签、文字、橡皮'),
+        (mod('T'), '翻译选中文字；未选中时打开或关闭翻译窗口'),
+        ('PageDown / 空格 / Home / End', '翻页、回到开头或末尾'),
+        ('双击', '鼠标选中一个词；触屏放大或复原'),
+        (mod('S'), '把批注写入 PDF'),
+        (mod('M', shift: true), '复制批注为 Markdown'),
+        ('${mod('F')} / F3 / Shift + F3', '全文搜索 / 下一处 / 上一处'),
+        (mod('G'), '跳转到页码'),
+        (apple ? '⌘[ / ⌘]' : 'Alt + ← / →', '返回 / 前进到上次跳转的位置'),
+        (apple ? '⌘Z / ⇧⌘Z' : 'Ctrl + Z / Ctrl + Y', '撤销 / 重做'),
+        (mod('B'), '书签'),
+        (apple ? '⌘= / ⌘- / ⌘0' : 'Ctrl + = / - / 0', '放大 / 缩小 / 重置为 100%'),
+        (apple ? '⇧⌘2 / ⇧⌘3' : 'Ctrl + Shift + 2 / 3', '适应宽度 / 适应整页'),
+        ('Delete', '删除选中的批注'),
+        (apple ? '⌃Tab / ⌘W' : 'Ctrl + Tab / Ctrl + W', '切换 / 关闭文档'),
+        ('Esc', '取消选择、退出工具、收起工具坞或关闭搜索'),
+      ];
+      return Padding(
+        padding: const EdgeInsets.all(22),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('键盘快捷键', style: context.text.titleLarge?.copyWith(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 12),
+            for (final (k, v) in rows)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 5),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 190,
+                      child: Text(
+                        k,
+                        style: context.text.labelLarge?.copyWith(fontFamily: apple ? 'Menlo' : 'Consolas'),
+                      ),
+                    ),
+                    Expanded(child: Text(v, style: context.text.bodyMedium)),
+                  ],
+                ),
               ),
+            const SizedBox(height: 14),
+            Align(
+              alignment: Alignment.centerRight,
+              child: PillButton(label: '好', compact: true, onPressed: () => Navigator.of(context).pop()),
             ),
-          const SizedBox(height: 14),
-          Align(alignment: Alignment.centerRight, child: PillButton(label: '好', compact: true, onPressed: () => Navigator.of(context).pop())),
-        ],
-      ),
-    ),
+          ],
+        ),
+      );
+    },
   );
 
   Future<void> _close() async {
@@ -1830,7 +1886,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   }
 
   /// The reader's shortcuts, except those a text field being typed into needs
-  /// for itself (letters, Backspace, Delete, Ctrl+Z / Ctrl+Y).
+  /// for itself (letters, Backspace, Delete, Ctrl/⌘+Z, Ctrl/⌘+Y).
   KeyEventResult _onKey(FocusNode _, KeyEvent event) {
     if (!widget.isActive || event is KeyUpEvent) return KeyEventResult.ignored;
     final typing = _typing;
@@ -1849,7 +1905,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     if (!activator.control && !activator.alt && !activator.meta) {
       return key != LogicalKeyboardKey.escape && key != LogicalKeyboardKey.f1 && key != LogicalKeyboardKey.f3;
     }
-    return activator.control && (key == LogicalKeyboardKey.keyZ || key == LogicalKeyboardKey.keyY);
+    return (activator.control || activator.meta) && (key == LogicalKeyboardKey.keyZ || key == LogicalKeyboardKey.keyY);
   }
 
   /// F3 / Shift+F3: the next or previous match (or the search field).
@@ -1874,58 +1930,65 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     _history.record(_viewer.isReady ? (_viewer.pageNumber ?? _c.currentPage) : _c.currentPage, matches[i].pageNumber);
   }
 
-  Map<ShortcutActivator, VoidCallback> get _shortcuts => {
-    const SingleActivator(LogicalKeyboardKey.keyO, control: true): () => _app.pickAndOpenPdf(),
-    const SingleActivator(LogicalKeyboardKey.arrowLeft,alt:true): ()=>_historyStep(false),
-    const SingleActivator(LogicalKeyboardKey.arrowRight,alt:true): ()=>_historyStep(true),
-    const SingleActivator(LogicalKeyboardKey.keyG, control: true): _promptJump,
-    const SingleActivator(LogicalKeyboardKey.keyF, control: true): _c.focusSearch,
-    const SingleActivator(LogicalKeyboardKey.f3): () => _searchStep(true),
-    const SingleActivator(LogicalKeyboardKey.f3, shift: true): () => _searchStep(false),
-    const SingleActivator(LogicalKeyboardKey.keyS, control: true): _saveNow,
-    const SingleActivator(LogicalKeyboardKey.keyM, control: true, shift: true): _copyMarkdown,
-    const SingleActivator(LogicalKeyboardKey.keyZ, control: true): _c.undo,
-    const SingleActivator(LogicalKeyboardKey.keyZ, control: true, shift: true): _c.redo,
-    const SingleActivator(LogicalKeyboardKey.keyY, control: true): _c.redo,
-    const SingleActivator(LogicalKeyboardKey.keyB, control: true): () => _c.toggleBookmark(_c.currentPage),
-    const SingleActivator(LogicalKeyboardKey.equal, control: true): () => _viewer.isReady ? _viewer.zoomUp() : null,
-    const SingleActivator(LogicalKeyboardKey.minus, control: true): () => _viewer.isReady ? _viewer.zoomDown() : null,
-    const SingleActivator(LogicalKeyboardKey.digit0, control: true): _resetZoom,
-    const SingleActivator(LogicalKeyboardKey.digit1, control: true, shift: true): _resetZoom,
-    const SingleActivator(LogicalKeyboardKey.digit2, control: true, shift: true): _fitWidth,
-    const SingleActivator(LogicalKeyboardKey.digit3, control: true, shift: true): _fitPage,
-    const SingleActivator(LogicalKeyboardKey.keyW, control: true): _close,
-    const SingleActivator(LogicalKeyboardKey.tab, control: true): () => _app.cycleTab(1),
-    const SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true): () => _app.cycleTab(-1),
-    const SingleActivator(LogicalKeyboardKey.f1): _showShortcuts,
-    const SingleActivator(LogicalKeyboardKey.keyT, control: true): _toggleTranslation,
-    const SingleActivator(LogicalKeyboardKey.escape): _handleBack,
-    const SingleActivator(LogicalKeyboardKey.delete): () {
-      final a = _c.selectedAnnotation;
-      if (a != null) _deleteWithUndo(a);
-    },
-    const SingleActivator(LogicalKeyboardKey.backspace): () {
-      final a = _c.selectedAnnotation;
-      if (a != null) _deleteWithUndo(a);
-    },
-    if (_hasSelection) ...{
-      const SingleActivator(LogicalKeyboardKey.keyN): () => _applyTextAction(TextAction.comment),
-      const SingleActivator(LogicalKeyboardKey.keyH): () => _applyTextAction(TextAction.highlight),
-      const SingleActivator(LogicalKeyboardKey.keyU): () => _applyTextAction(TextAction.underline),
-      const SingleActivator(LogicalKeyboardKey.keyS): () => _applyTextAction(TextAction.strike),
-    } else ...{
-      // Tools, as the F1 sheet lists them.
-      const SingleActivator(LogicalKeyboardKey.keyV): () => _c.pickTool(AnnotationTool.browse),
-      const SingleActivator(LogicalKeyboardKey.keyH): () => _c.pickTool(AnnotationTool.highlight),
-      const SingleActivator(LogicalKeyboardKey.keyU): () => _c.pickTool(AnnotationTool.underline),
-      const SingleActivator(LogicalKeyboardKey.keyP): () => _c.pickTool(AnnotationTool.pen),
-      const SingleActivator(LogicalKeyboardKey.keyM): () => _c.pickTool(AnnotationTool.marker),
-      const SingleActivator(LogicalKeyboardKey.keyR): () => _c.pickTool(AnnotationTool.shape),
-      const SingleActivator(LogicalKeyboardKey.keyN): () => _c.pickTool(AnnotationTool.stickyNote),
-      const SingleActivator(LogicalKeyboardKey.keyT): () => _c.pickTool(AnnotationTool.textBox),
-      const SingleActivator(LogicalKeyboardKey.keyE): () => _c.pickTool(AnnotationTool.eraser),
-    },
-  };
+  Map<ShortcutActivator, VoidCallback> get _shortcuts {
+    final apple = AppShortcuts.isApple(context);
+    return {
+      ...AppShortcuts.primary(LogicalKeyboardKey.keyO, () => _app.pickAndOpenPdf(), apple: apple),
+      const SingleActivator(LogicalKeyboardKey.arrowLeft, alt: true): () => _historyStep(false),
+      const SingleActivator(LogicalKeyboardKey.arrowRight, alt: true): () => _historyStep(true),
+      if (apple) ...{
+        const SingleActivator(LogicalKeyboardKey.bracketLeft, meta: true): () => _historyStep(false),
+        const SingleActivator(LogicalKeyboardKey.bracketRight, meta: true): () => _historyStep(true),
+      },
+      ...AppShortcuts.primary(LogicalKeyboardKey.keyG, _promptJump, apple: apple),
+      ...AppShortcuts.primary(LogicalKeyboardKey.keyF, _c.focusSearch, apple: apple),
+      const SingleActivator(LogicalKeyboardKey.f3): () => _searchStep(true),
+      const SingleActivator(LogicalKeyboardKey.f3, shift: true): () => _searchStep(false),
+      ...AppShortcuts.primary(LogicalKeyboardKey.keyS, _saveNow, apple: apple),
+      ...AppShortcuts.primary(LogicalKeyboardKey.keyM, _copyMarkdown, apple: apple, shift: true),
+      ...AppShortcuts.primary(LogicalKeyboardKey.keyZ, _c.undo, apple: apple),
+      ...AppShortcuts.primary(LogicalKeyboardKey.keyZ, _c.redo, apple: apple, shift: true),
+      ...AppShortcuts.primary(LogicalKeyboardKey.keyY, _c.redo, apple: apple),
+      ...AppShortcuts.primary(LogicalKeyboardKey.keyB, () => _c.toggleBookmark(_c.currentPage), apple: apple),
+      ...AppShortcuts.primary(LogicalKeyboardKey.equal, () => _viewer.isReady ? _viewer.zoomUp() : null, apple: apple),
+      ...AppShortcuts.primary(LogicalKeyboardKey.minus, () => _viewer.isReady ? _viewer.zoomDown() : null, apple: apple),
+      ...AppShortcuts.primary(LogicalKeyboardKey.digit0, _resetZoom, apple: apple),
+      ...AppShortcuts.primary(LogicalKeyboardKey.digit1, _resetZoom, apple: apple, shift: true),
+      ...AppShortcuts.primary(LogicalKeyboardKey.digit2, _fitWidth, apple: apple, shift: true),
+      ...AppShortcuts.primary(LogicalKeyboardKey.digit3, _fitPage, apple: apple, shift: true),
+      ...AppShortcuts.primary(LogicalKeyboardKey.keyW, _close, apple: apple),
+      const SingleActivator(LogicalKeyboardKey.tab, control: true): () => _app.cycleTab(1),
+      const SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true): () => _app.cycleTab(-1),
+      const SingleActivator(LogicalKeyboardKey.f1): _showShortcuts,
+      ...AppShortcuts.primary(LogicalKeyboardKey.keyT, _toggleTranslation, apple: apple),
+      const SingleActivator(LogicalKeyboardKey.escape): _handleBack,
+      const SingleActivator(LogicalKeyboardKey.delete): () {
+        final a = _c.selectedAnnotation;
+        if (a != null) _deleteWithUndo(a);
+      },
+      const SingleActivator(LogicalKeyboardKey.backspace): () {
+        final a = _c.selectedAnnotation;
+        if (a != null) _deleteWithUndo(a);
+      },
+      if (_hasSelection) ...{
+        const SingleActivator(LogicalKeyboardKey.keyN): () => _applyTextAction(TextAction.comment),
+        const SingleActivator(LogicalKeyboardKey.keyH): () => _applyTextAction(TextAction.highlight),
+        const SingleActivator(LogicalKeyboardKey.keyU): () => _applyTextAction(TextAction.underline),
+        const SingleActivator(LogicalKeyboardKey.keyS): () => _applyTextAction(TextAction.strike),
+      } else ...{
+        // Tools, as the F1 sheet lists them.
+        const SingleActivator(LogicalKeyboardKey.keyV): () => _c.pickTool(AnnotationTool.browse),
+        const SingleActivator(LogicalKeyboardKey.keyH): () => _c.pickTool(AnnotationTool.highlight),
+        const SingleActivator(LogicalKeyboardKey.keyU): () => _c.pickTool(AnnotationTool.underline),
+        const SingleActivator(LogicalKeyboardKey.keyP): () => _c.pickTool(AnnotationTool.pen),
+        const SingleActivator(LogicalKeyboardKey.keyM): () => _c.pickTool(AnnotationTool.marker),
+        const SingleActivator(LogicalKeyboardKey.keyR): () => _c.pickTool(AnnotationTool.shape),
+        const SingleActivator(LogicalKeyboardKey.keyN): () => _c.pickTool(AnnotationTool.stickyNote),
+        const SingleActivator(LogicalKeyboardKey.keyT): () => _c.pickTool(AnnotationTool.textBox),
+        const SingleActivator(LogicalKeyboardKey.keyE): () => _c.pickTool(AnnotationTool.eraser),
+      },
+    };
+  }
 
   void _toggleTools() => _c.setToolsOpen(!_c.toolsOpen);
 
@@ -2108,7 +2171,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                       top: topClear,
                       bottom: 16 + pad.bottom,
                       width: panelW,
-                      child: Opacity(opacity: t.clamp(0.0, 1.0), child: child),
+                      child: RepaintBoundary(child: Opacity(opacity: t.clamp(0.0, 1.0), child: child)),
                     ),
               child: LiquidGlass(
                 borderRadius: 28,
@@ -2131,7 +2194,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
               top: pad.top + 10 - (1 - t) * (bar + 40),
               child: IgnorePointer(
                 ignoring: !hud,
-                child: Opacity(opacity: t.clamp(0.0, 1.0), child: child),
+                child: RepaintBoundary(child: Opacity(opacity: t.clamp(0.0, 1.0), child: child)),
               ),
             ),
             child: FadeTransition(
@@ -2165,20 +2228,22 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
               top: topClear + 16,
               bottom: bottomClear,
               width: 210,
-              child: FadeTransition(
-                opacity: _chromeIn,
-                child: IgnorePointer(
-                  ignoring: !hud,
-                  child: AnimatedOpacity(
-                    opacity: hud ? 1 : 0,
-                    duration: Motion.medium,
-                    child: PageScrubber(
-                      viewer: _viewer,
-                      document: _document,
-                      pageCount: _c.pageCount,
-                      currentPage: _c.currentPage,
-                      onGoToPage: _goToPage,
-                      onScrubJump: _history.record,
+              child: RepaintBoundary(
+                child: FadeTransition(
+                  opacity: _chromeIn,
+                  child: IgnorePointer(
+                    ignoring: !hud,
+                    child: AnimatedOpacity(
+                      opacity: hud ? 1 : 0,
+                      duration: Motion.medium,
+                      child: PageScrubber(
+                        viewer: _viewer,
+                        document: _document,
+                        pageCount: _c.pageCount,
+                        currentPage: _c.currentPage,
+                        onGoToPage: _goToPage,
+                        onScrubJump: _history.record,
+                      ),
                     ),
                   ),
                 ),
@@ -2197,9 +2262,11 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                     bottom: math.max(pad.bottom + 14, tr.cover.bottom + 8) - (1 - t) * (kToolDockClearance + 24),
                     child: IgnorePointer(
                       ignoring: !_c.toolsOpen || t < .6,
-                      child: Opacity(
-                        opacity: t.clamp(0.0, 1.0),
-                        child: Transform.scale(scale: .9 + .1 * t, alignment: Alignment.bottomCenter, child: child),
+                      child: RepaintBoundary(
+                        child: Opacity(
+                          opacity: t.clamp(0.0, 1.0),
+                          child: Transform.scale(scale: .9 + .1 * t, alignment: Alignment.bottomCenter, child: child),
+                        ),
                       ),
                     ),
                   ),
@@ -2210,19 +2277,21 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           ),
           if (widget.isActive)
             Positioned.fill(
-              child: FadeTransition(
-                opacity: _chromeIn,
-                child: TranslationOverlay(
-                  key: const ValueKey('reader-translation'),
-                  controller: _app.translation,
-                  area: tr.area,
-                  dockBounds: tr.dockBounds,
-                  compact: compact,
-                  onSetup: _setUpTranslation,
-                  anchor: _selectionInPane,
-                  anchorKey: _selectionDocRect,
-                  anchorChanges: _viewer,
-                  onCopied: (message) => AppToast.show(context, message, kind: ToastKind.success),
+              child: RepaintBoundary(
+                child: FadeTransition(
+                  opacity: _chromeIn,
+                  child: TranslationOverlay(
+                    key: const ValueKey('reader-translation'),
+                    controller: _app.translation,
+                    area: tr.area,
+                    dockBounds: tr.dockBounds,
+                    compact: compact,
+                    onSetup: _setUpTranslation,
+                    anchor: _selectionInPane,
+                    anchorKey: _selectionDocRect,
+                    anchorChanges: _viewer,
+                    onCopied: (message) => AppToast.show(context, message, kind: ToastKind.success),
+                  ),
                 ),
               ),
             ),

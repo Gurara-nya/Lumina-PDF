@@ -13,8 +13,9 @@ class ThumbnailService {
   ThumbnailService(this._storage);
 
   final StorageService _storage;
+  static const _verifyTtl = Duration(seconds: 15);
   final Map<String, Future<File?>> _pending = {};
-  final _cached = <String, ({int modified, int bytes, File file})>{};
+  final _cached = <String, ({int modified, int bytes, File file, DateTime verifiedAt})>{};
   Future<void> _queue = Future.value();
 
   Future<File?> cover(String pdfPath, {int page = 1, double width = 320}) {
@@ -54,8 +55,11 @@ class ThumbnailService {
     final cached = _cached.remove(key);
     if (stat.type != FileSystemEntityType.file) return null;
     final modified = stat.modified.microsecondsSinceEpoch;
-    if (cached != null && cached.modified == modified && cached.bytes == stat.size && await cached.file.exists()) {
-      _cached[key] = cached;
+    if (cached != null &&
+        cached.modified == modified &&
+        cached.bytes == stat.size &&
+        (DateTime.now().difference(cached.verifiedAt) < _verifyTtl || await cached.file.exists())) {
+      _cached[key] = (modified: cached.modified, bytes: cached.bytes, file: cached.file, verifiedAt: DateTime.now());
       return cached.file;
     }
     final dir = await _storage.subDir('thumbnails');
@@ -76,7 +80,7 @@ class ThumbnailService {
         return null;
       }
     }
-    _cached[key] = (modified: modified, bytes: stat.size, file: out);
+    _cached[key] = (modified: modified, bytes: stat.size, file: out, verifiedAt: DateTime.now());
     if (_cached.length > 128) _cached.remove(_cached.keys.first);
     return out;
   }

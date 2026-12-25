@@ -11,7 +11,9 @@ import '../design/controls.dart';
 import '../design/glass.dart';
 import '../design/motion.dart';
 import '../design/overlays.dart';
+import '../design/route_motion.dart';
 import '../design/shapes.dart';
+import '../design/shortcuts.dart';
 import '../design/surface.dart';
 import '../design/tokens.dart';
 import '../models/document_session.dart';
@@ -210,7 +212,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
         final annotatedDocs = all.where((d) => d.annotationCount > 0).length;
 
         final headerHeight = context.isDesktop ? 40.0 : 44.0;
-        return LargeTitleScrollView(
+        return ArrivalCacheExtentBuilder(
+          builder: (context, cacheExtent) => LargeTitleScrollView(
+          cacheExtent: cacheExtent,
           title: '书架',
           subtitle: _greeting(),
           actions: [
@@ -231,7 +235,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 icon: Icons.add_rounded,
                 label: compact ? null : '打开 PDF',
                 prominent: true,
-                tooltip: '打开 PDF (Ctrl+O)',
+                tooltip: '打开 PDF (${AppShortcuts.label(context, 'O')})',
                 onPressed: () => _pick(b),
               ),
             ),
@@ -367,6 +371,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 ),
               ),
           ],
+          ),
         );
       },
     );

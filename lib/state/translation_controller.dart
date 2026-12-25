@@ -304,15 +304,35 @@ class TranslationController extends ChangeNotifier {
       instructions: _settings.instructions,
       terms: terms,
     );
+    var deltaFlushScheduled = false;
+    var settledLength = -1;
+    void flushStreamed() {
+      if (!deltaFlushScheduled || generation != _generation) return;
+      if (buffer.length != settledLength) {
+        settledLength = buffer.length;
+        scheduleMicrotask(flushStreamed);
+        return;
+      }
+      deltaFlushScheduled = false;
+      job.value = job.value.copyWith(phase: TranslationPhase.streaming, result: buffer.toString());
+    }
+
     _running = translator
         .translate(request, endpoint)
         .listen(
           (delta) {
             if (generation != _generation) return;
             buffer.write(delta);
-            job.value = job.value.copyWith(phase: TranslationPhase.streaming, result: buffer.toString());
+            // Coalesce multi-delta SSE chunks arriving in the same microtask
+            // burst into one String allocation and one ValueNotifier emission.
+            if (!deltaFlushScheduled) {
+              deltaFlushScheduled = true;
+              settledLength = -1;
+              scheduleMicrotask(flushStreamed);
+            }
           },
           onError: (Object e) {
+            deltaFlushScheduled = false;
             if (generation != _generation) return;
             _running = null;
             final failure = e is TranslationException ? e : OpenAiTranslator.describe(e, endpoint);
@@ -323,6 +343,7 @@ class TranslationController extends ChangeNotifier {
             );
           },
           onDone: () {
+            deltaFlushScheduled = false;
             if (generation != _generation) return;
             _running = null;
             final result = buffer.toString().trim();

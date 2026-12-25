@@ -10,6 +10,7 @@ import '../design/fold_layout.dart';
 import '../design/motion.dart';
 import '../design/navigation.dart';
 import '../design/overlays.dart';
+import '../design/shortcuts.dart';
 import '../design/tokens.dart';
 import '../design/transitions.dart';
 import '../models/document_session.dart';
@@ -474,13 +475,14 @@ class WorkspaceShortcuts extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final apple = AppShortcuts.isApple(context);
     return CallbackShortcuts(
       bindings: {
-        const SingleActivator(LogicalKeyboardKey.keyO, control: true): () => app.pickAndOpenPdf(),
-        const SingleActivator(LogicalKeyboardKey.comma, control: true): () => app.showPage(ShellPage.settings),
-        const SingleActivator(LogicalKeyboardKey.digit1, control: true): () => app.showPage(ShellPage.library),
-        const SingleActivator(LogicalKeyboardKey.digit2, control: true): () => app.showPage(ShellPage.annotations),
-        const SingleActivator(LogicalKeyboardKey.digit3, control: true): () => app.showPage(ShellPage.settings),
+        ...AppShortcuts.primary(LogicalKeyboardKey.keyO, () => app.pickAndOpenPdf(), apple: apple),
+        ...AppShortcuts.primary(LogicalKeyboardKey.comma, () => app.showPage(ShellPage.settings), apple: apple),
+        ...AppShortcuts.primary(LogicalKeyboardKey.digit1, () => app.showPage(ShellPage.library), apple: apple),
+        ...AppShortcuts.primary(LogicalKeyboardKey.digit2, () => app.showPage(ShellPage.annotations), apple: apple),
+        ...AppShortcuts.primary(LogicalKeyboardKey.digit3, () => app.showPage(ShellPage.settings), apple: apple),
       },
       child: child,
     );

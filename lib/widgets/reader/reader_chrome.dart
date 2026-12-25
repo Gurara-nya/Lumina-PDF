@@ -10,6 +10,7 @@ import '../../design/controls.dart';
 import '../../design/glass.dart';
 import '../../design/motion.dart';
 import '../../design/scrolling_title.dart';
+import '../../design/shortcuts.dart';
 import '../../design/tokens.dart';
 import '../../state/reader_controller.dart';
 
@@ -100,7 +101,7 @@ class ReaderTopBar extends StatelessWidget {
                       if (showTabs)
                         GlassGroupItem(
                           icon: Icons.filter_none_rounded,
-                          tooltip: '打开的文档 (Ctrl+Tab 切换)',
+                          tooltip: '打开的文档 (${AppShortcuts.isApple(context) ? '⌃Tab' : 'Ctrl+Tab'} 切换)',
                           badge: openCount > 1 ? openCount : null,
                           onMenu: onDocuments,
                         ),
@@ -143,14 +144,14 @@ class ReaderTopBar extends StatelessWidget {
                     : [
                         GlassGroupItem(
                           icon: Icons.search_rounded,
-                          tooltip: '搜索 (Ctrl+F)',
+                          tooltip: '搜索 (${AppShortcuts.label(context, 'F')})',
                           onPressed: () => c.setSearchActive(true),
                         ),
                         GlassGroupItem(
                           icon: Icons.bookmark_border_rounded,
                           activeIcon: Icons.bookmark_rounded,
                           selected: marked,
-                          tooltip: marked ? '移除书签 (Ctrl+B)' : '添加书签 (Ctrl+B)',
+                          tooltip: '${marked ? '移除书签' : '添加书签'} (${AppShortcuts.label(context, 'B')})',
                           onPressed: () => c.toggleBookmark(c.currentPage),
                         ),
                       ],

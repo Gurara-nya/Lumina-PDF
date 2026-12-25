@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../design/colors.dart';
 import '../../design/controls.dart';
 import '../../design/overlays.dart';
+import '../../design/shortcuts.dart';
 import '../../design/tokens.dart';
 import '../../models/annotation.dart';
 
@@ -118,7 +119,7 @@ Future<EditorResult<NoteDraft>?> showNoteEditor(
       builder: (context, setLocal) {
         void save() => Navigator.of(context).pop(EditorResult.save(NoteDraft(title: title.text.trim(), content: body.text.trim(), color: color)));
         return CallbackShortcuts(
-          bindings: {const SingleActivator(LogicalKeyboardKey.enter, control: true): save},
+          bindings: AppShortcuts.primary(LogicalKeyboardKey.enter, save, apple: AppShortcuts.isApple(context)),
           child: Padding(
             padding: const EdgeInsets.all(20),
             child: Column(
@@ -138,7 +139,9 @@ Future<EditorResult<NoteDraft>?> showNoteEditor(
                   autofocus: true,
                   minLines: 3,
                   maxLines: 8,
-                  decoration: const InputDecoration(hintText: '写下想法、总结或审阅意见…（Ctrl+Enter 保存）'),
+                  decoration: InputDecoration(
+                    hintText: '写下想法、总结或审阅意见…（${AppShortcuts.label(context, 'Enter')} 保存）',
+                  ),
                 ),
                 const SizedBox(height: 14),
                 _swatches(color, (c) => setLocal(() => color = c)),
@@ -176,7 +179,7 @@ Future<EditorResult<TextBoxDraft>?> showTextBoxEditor(
       builder: (context, setLocal) {
         void save() => Navigator.of(context).pop(EditorResult.save(TextBoxDraft(text: text.text, fontSize: size, color: color, background: bg)));
         return CallbackShortcuts(
-          bindings: {const SingleActivator(LogicalKeyboardKey.enter, control: true): save},
+          bindings: AppShortcuts.primary(LogicalKeyboardKey.enter, save, apple: AppShortcuts.isApple(context)),
           child: Padding(
             padding: const EdgeInsets.all(20),
             child: Column(
@@ -260,7 +263,7 @@ class _CommentEditorState extends State<_CommentEditor> {
     final a = widget.annotation;
     final q = a is TextMarkupAnnotation && a.quotedText.trim().isNotEmpty ? a.quotedText.trim() : widget.quote.trim();
     return CallbackShortcuts(
-      bindings: {const SingleActivator(LogicalKeyboardKey.enter, control: true): _save},
+      bindings: AppShortcuts.primary(LogicalKeyboardKey.enter, _save, apple: AppShortcuts.isApple(context)),
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(18),
         child: Column(

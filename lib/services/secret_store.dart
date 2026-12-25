@@ -46,6 +46,11 @@ class SecretStore {
       return;
     }
     await file.parent.create(recursive: true);
+    if (!Platform.isWindows && !Platform.isAndroid) {
+      try {
+        await Process.run('/bin/chmod', ['700', file.parent.path]);
+      } catch (_) {}
+    }
     final raw = Uint8List.fromList(utf8.encode(value));
     String sealed;
     try {
@@ -56,6 +61,11 @@ class SecretStore {
     final temp = File('${file.path}.${const Uuid().v4()}.tmp');
     try {
       await temp.writeAsString(sealed, flush: true);
+      if (!Platform.isWindows && !Platform.isAndroid) {
+        try {
+          await Process.run('/bin/chmod', ['600', temp.path]);
+        } catch (_) {}
+      }
       await temp.rename(file.path);
     } finally {
       if (await temp.exists()) await temp.delete();

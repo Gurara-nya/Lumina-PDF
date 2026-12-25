@@ -5,6 +5,7 @@ import '../../design/controls.dart';
 import '../../design/glass.dart';
 import '../../design/motion.dart';
 import '../../design/navigation.dart';
+import '../../design/shortcuts.dart';
 import '../../design/tokens.dart';
 import '../../models/annotation.dart';
 import '../../state/reader_controller.dart';
@@ -67,12 +68,12 @@ class ToolDock extends StatelessWidget {
                     items: [
                       GlassGroupItem(
                         icon: Icons.undo_rounded,
-                        tooltip: '撤销 (Ctrl+Z)',
+                        tooltip: '撤销 (${AppShortcuts.label(context, 'Z')})',
                         onPressed: controller.canUndo ? controller.undo : null,
                       ),
                       GlassGroupItem(
                         icon: Icons.redo_rounded,
-                        tooltip: '重做 (Ctrl+Y)',
+                        tooltip: '重做 (${AppShortcuts.isApple(context) ? '⇧⌘Z' : 'Ctrl+Y'})',
                         onPressed: controller.canRedo ? controller.redo : null,
                       ),
                     ],

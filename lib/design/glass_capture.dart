@@ -14,6 +14,9 @@ class GlassCaptureHost extends SingleChildRenderObjectWidget {
 
   @visibleForTesting
   static int liveCaptureImages = 0;
+
+  @visibleForTesting
+  static int reusedTiles = 0;
   static const _profile = bool.fromEnvironment('LG_PROFILE');
   static int sampledPixels = 0;
   static int composedFrames = 0;
@@ -102,6 +105,7 @@ class _GlassHostLayer extends ContainerLayer {
   Rect viewport = Rect.zero;
   double ratio = 1;
   final _pages = <_CapturePage>[];
+  var _panes = <_GlassPaneLayer>{};
 
   @override
   bool get alwaysNeedsAddToScene => true;
@@ -111,6 +115,10 @@ class _GlassHostLayer extends ContainerLayer {
     if (GlassCaptureHost._profile) GlassCaptureHost.composedFrames++;
     final scan = _GlassScan(viewport, ratio);
     final root = scan.read(this, Matrix4.identity(), viewport);
+    for (final stale in _panes.difference(scan.activePanes)) {
+      stale.clearSample();
+    }
+    _panes = scan.activePanes;
     var page = 0;
     void render(List<_GlassSlot> slots) {
       if (slots.isEmpty) return;
@@ -140,6 +148,10 @@ class _GlassHostLayer extends ContainerLayer {
 
   @override
   void dispose() {
+    for (final pane in _panes) {
+      pane.clearSample();
+    }
+    _panes = {};
     for (final page in _pages) {
       page.dispose();
     }
@@ -238,6 +250,7 @@ class _GlassScan {
   final Rect viewport;
   final double dpr;
   final levels = <List<_GlassSlot>>[];
+  final activePanes = <_GlassPaneLayer>{};
   final _earlier = <(Rect, int)>[];
   int _next = 0;
 
@@ -311,6 +324,7 @@ class _GlassScan {
           final density = sigma > 0 ? (3.0 / sigma).clamp(0.2, 2.0) : 2.0;
           final scale = math.min(math.min(dpr, density), 1536 / region.longestSide);
           levels[depth].add(_GlassSlot(layer, index, local, region, scale, sigma));
+          activePanes.add(layer);
           _earlier.add((visible, depth));
         } else {
           layer.clearSample();
@@ -461,9 +475,18 @@ class _ScenePart {
   }
 }
 
+typedef _CachedTile = ({
+  List<Object?> signature,
+  Rect region,
+  double scale,
+  double sigma,
+  Rect atlasRect,
+});
+
 class _CapturePage {
   ui.Image? _image;
   List<Object?> _key = const [];
+  List<_CachedTile> _tiles = const [];
 
   void update(_ScenePart root, List<_GlassSlot> requests) {
     final key = <Object?>[];
@@ -530,28 +553,67 @@ class _CapturePage {
       return;
     }
     if (_image == null || !listEquals(_key, key)) {
+      // Carry unchanged tiles forward from the previous atlas on Impeller
+      // (skipped on Skia, where drawImageRect retains the source image chain).
+      final prevImage = _image;
+      final canCarry = prevImage != null && ui.ImageFilter.isShaderFilterSupported;
+      final nextTiles = <_CachedTile>[];
       final recorder = ui.PictureRecorder();
       final canvas = Canvas(recorder);
-      for (final slot in slots) {
+      for (var i = 0; i < slots.length; i++) {
+        final slot = slots[i];
+        final sig = signatures[i];
         final tile = slot.origin & Size(slot.width.toDouble(), slot.height.toDouble());
-        canvas.save();
-        canvas.clipRect(tile);
-        if (slot.sigma > 0) {
-          final blur = slot.sigma * slot.scale;
-          canvas.saveLayer(
-            tile,
-            Paint()..imageFilter = ui.ImageFilter.blur(sigmaX: blur, sigmaY: blur, tileMode: TileMode.clamp),
-          );
+        _CachedTile? carried;
+        if (canCarry) {
+          for (final prev in _tiles) {
+            if (prev.scale == slot.scale &&
+                prev.sigma == slot.sigma &&
+                prev.region == slot.region &&
+                prev.atlasRect.size == tile.size &&
+                listEquals(prev.signature, sig)) {
+              carried = prev;
+              break;
+            }
+          }
         }
-        // Restore the tile transform before resolving its blur in atlas pixels.
-        canvas.save();
-        canvas.translate(slot.origin.dx, slot.origin.dy);
-        canvas.scale(slot.scale);
-        canvas.translate(-slot.region.left, -slot.region.top);
-        root.replay(slot, canvas, <Object?>[]);
-        canvas.restore();
-        if (slot.sigma > 0) canvas.restore();
-        canvas.restore();
+        if (carried != null && prevImage != null) {
+          canvas.drawImageRect(
+            prevImage,
+            carried.atlasRect,
+            tile,
+            Paint()
+              ..filterQuality = FilterQuality.none
+              ..blendMode = BlendMode.src,
+          );
+          if (GlassCaptureHost._profile || kDebugMode) GlassCaptureHost.reusedTiles++;
+        } else {
+          canvas.save();
+          canvas.clipRect(tile);
+          if (slot.sigma > 0) {
+            final blur = slot.sigma * slot.scale;
+            canvas.saveLayer(
+              tile,
+              Paint()..imageFilter = ui.ImageFilter.blur(sigmaX: blur, sigmaY: blur, tileMode: TileMode.clamp),
+            );
+          }
+          // Restore the tile transform before resolving its blur in atlas pixels.
+          canvas.save();
+          canvas.translate(slot.origin.dx, slot.origin.dy);
+          canvas.scale(slot.scale);
+          canvas.translate(-slot.region.left, -slot.region.top);
+          root.replay(slot, canvas, <Object?>[]);
+          canvas.restore();
+          if (slot.sigma > 0) canvas.restore();
+          canvas.restore();
+        }
+        nextTiles.add((
+          signature: sig,
+          region: slot.region,
+          scale: slot.scale,
+          sigma: slot.sigma,
+          atlasRect: tile,
+        ));
       }
       final picture = recorder.endRecording();
       final next = picture.toImageSync(width, height);
@@ -563,6 +625,7 @@ class _CapturePage {
       _image?.dispose();
       _image = next;
       _key = key;
+      _tiles = nextTiles;
       if (GlassCaptureHost._profile || kDebugMode) GlassCaptureHost.captures++;
       if (GlassCaptureHost._profile) GlassCaptureHost.sampledPixels += width * height;
     }
@@ -583,5 +646,6 @@ class _CapturePage {
     _image?.dispose();
     _image = null;
     _key = const [];
+    _tiles = const [];
   }
 }

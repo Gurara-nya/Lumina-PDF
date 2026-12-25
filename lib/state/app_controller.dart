@@ -602,13 +602,23 @@ class AppController extends ChangeNotifier {
 
   /// Whether [revealInFolder] can show files here. Android keeps opened PDFs
   /// as private copies that no file manager can browse to.
-  static bool get canRevealFiles => Platform.isWindows;
+  static bool get canRevealFiles => Platform.isWindows || Platform.isMacOS;
 
-  /// Opens File Explorer at [path] with the file selected, or at its folder
-  /// when the file is gone. False when neither exists.
+  /// Opens File Explorer / Finder at [path] with the file selected, or at its
+  /// folder when the file is gone. False when neither exists.
   Future<bool> revealInFolder(String path) async {
     if (!canRevealFiles) return false;
     final file = p.normalize(path);
+    if (Platform.isMacOS) {
+      if (await File(file).exists()) {
+        final res = await Process.run('/usr/bin/open', ['-R', file]);
+        return res.exitCode == 0;
+      }
+      final folder = p.dirname(file);
+      if (!await Directory(folder).exists()) return false;
+      final res = await Process.run('/usr/bin/open', [folder]);
+      return res.exitCode == 0;
+    }
     // Explorer splits `/select,<path>` at commas, so such paths open the folder.
     if (!file.contains(',') && await File(file).exists()) {
       await Process.run('explorer.exe', ['/select,', file]);

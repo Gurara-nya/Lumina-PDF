@@ -10,6 +10,7 @@ import 'package:path/path.dart' as p;
 import '../design/colors.dart';
 import '../design/controls.dart';
 import '../design/overlays.dart';
+import '../design/route_motion.dart';
 import '../design/shapes.dart';
 import '../design/surface.dart';
 import '../design/tokens.dart';
@@ -245,7 +246,9 @@ class _AnnotationsScreenState extends State<AnnotationsScreen> {
             _refresh();
             await _data;
           },
-          child: LargeTitleScrollView(
+          child: ArrivalCacheExtentBuilder(
+            builder: (context, cacheExtent) => LargeTitleScrollView(
+            cacheExtent: cacheExtent,
             maxContentWidth: 1040,
             title: '批注',
             subtitle: snap.hasData ? '共 $total 条，来自 ${data.length} 份文档' : '正在汇总…',
@@ -344,6 +347,7 @@ class _AnnotationsScreenState extends State<AnnotationsScreen> {
                   ),
                 ),
             ],
+          ),
           ),
         );
       },

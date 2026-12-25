@@ -6,6 +6,8 @@ import '../../design/controls.dart';
 import '../../design/glass.dart';
 import '../../design/motion.dart';
 import '../../design/overlays.dart';
+import '../../design/route_motion.dart';
+import '../../design/shortcuts.dart';
 import '../../design/surface.dart';
 import '../../design/tokens.dart';
 import '../../design/transitions.dart';
@@ -59,11 +61,12 @@ class _ReaderPanelContentState extends State<ReaderPanelContent> {
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
-    return ListenableBuilder(
-      listenable: c,
-      builder: (context, _) {
-        final panel = c.panel;
-        return Column(
+    return WidthBuilder(
+      builder: (context, _) => ListenableBuilder(
+        listenable: c,
+        builder: (context, _) {
+          final panel = c.panel;
+          return Column(
           children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
@@ -125,7 +128,8 @@ class _ReaderPanelContentState extends State<ReaderPanelContent> {
             ),
           ],
         );
-      },
+        },
+      ),
     );
   }
 
@@ -179,8 +183,10 @@ class _PagesGrid extends StatelessWidget {
     final c = widget.controller;
     if (doc == null) return const Center(child: CircularProgressIndicator());
     final scheme = context.scheme;
-    return GridView.builder(
+    return ArrivalCacheExtentBuilder(
+      builder: (context, cacheExtent) => GridView.builder(
       controller: widget.scrollController,
+      scrollCacheExtent: cacheExtent == null ? null : ScrollCacheExtent.pixels(cacheExtent),
       padding: const EdgeInsets.fromLTRB(14, 4, 14, 24),
       gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
         maxCrossAxisExtent: 150,
@@ -240,6 +246,7 @@ class _PagesGrid extends StatelessWidget {
           ),
         );
       },
+    ),
     );
   }
 }
@@ -265,10 +272,11 @@ class _OutlineList extends StatelessWidget {
     if (nodes.isEmpty) {
       return const _Empty(icon: Icons.toc_rounded, title: '没有内嵌目录', body: '这份 PDF 没有大纲。可以用页面缩略图或书签快速定位。');
     }
-    return ListView(
+    return ListView.builder(
       controller: widget.scrollController,
       padding: const EdgeInsets.fromLTRB(10, 0, 10, 24),
-      children: [for (final n in nodes) _OutlineNode(node: n, depth: 0, widget: widget)],
+      itemCount: nodes.length,
+      itemBuilder: (context, i) => _OutlineNode(node: nodes[i], depth: 0, widget: widget),
     );
   }
 }
@@ -367,11 +375,36 @@ class _AnnotationList extends StatefulWidget {
   State<_AnnotationList> createState() => _AnnotationListState();
 }
 
+sealed class _AnnRow {
+  const _AnnRow();
+}
+
+final class _AnnPageHeaderRow extends _AnnRow {
+  const _AnnPageHeaderRow(this.page);
+  final int page;
+}
+
+final class _AnnMarkRow extends _AnnRow {
+  const _AnnMarkRow(this.annotation);
+  final PdfAnnotation annotation;
+}
+
+final class _AnnForeignSectionRow extends _AnnRow {
+  const _AnnForeignSectionRow();
+}
+
+final class _AnnForeignMarkRow extends _AnnRow {
+  const _AnnForeignMarkRow(this.annotation);
+  final ForeignAnnotation annotation;
+}
+
 class _AnnotationListState extends State<_AnnotationList> {
   _AnnFilter _filter = _AnnFilter.all;
   String _query = '';
+  (int, int, _AnnFilter, String)? _cacheKey;
+  List<_AnnRow> _cachedRows = const [];
 
-  bool _match(PdfAnnotation a) {
+  bool _match(PdfAnnotation a, String q) {
     final okType = switch (_filter) {
       _AnnFilter.all => true,
       _AnnFilter.markup => a is TextMarkupAnnotation,
@@ -380,27 +413,46 @@ class _AnnotationListState extends State<_AnnotationList> {
       _AnnFilter.foreign => false,
     };
     if (!okType) return false;
-    final q = _query.trim().toLowerCase();
     if (q.isEmpty) return true;
     final quote = a is TextMarkupAnnotation ? a.quotedText : '';
     return '${a.summaryText} $quote ${a.comment}'.toLowerCase().contains(q);
+  }
+
+  List<_AnnRow> _rowsFor(ReaderController c) {
+    final q = _query.trim().toLowerCase();
+    final key = (c.mutationVersion, c.foreignAnnotations.length, _filter, q);
+    if (_cacheKey == key) return _cachedRows;
+    final items = c.annotations.where((a) => _match(a, q)).toList()
+      ..sort((a, b) {
+        final p = a.pageNumber.compareTo(b.pageNumber);
+        return p != 0 ? p : a.bounds.top.compareTo(b.bounds.top);
+      });
+    final foreign = (_filter == _AnnFilter.all || _filter == _AnnFilter.foreign)
+        ? c.foreignAnnotations.where((f) => q.isEmpty || f.contents.toLowerCase().contains(q)).toList()
+        : const <ForeignAnnotation>[];
+    final rows = <_AnnRow>[];
+    for (var i = 0; i < items.length; i++) {
+      if (i == 0 || items[i - 1].pageNumber != items[i].pageNumber) {
+        rows.add(_AnnPageHeaderRow(items[i].pageNumber));
+      }
+      rows.add(_AnnMarkRow(items[i]));
+    }
+    if (foreign.isNotEmpty) {
+      rows.add(const _AnnForeignSectionRow());
+      for (final f in foreign) {
+        rows.add(_AnnForeignMarkRow(f));
+      }
+    }
+    _cacheKey = key;
+    return _cachedRows = rows;
   }
 
   @override
   Widget build(BuildContext context) {
     final w = widget.widget;
     final c = w.controller;
-    final items = c.annotations.where(_match).toList()
-      ..sort((a, b) {
-        final p = a.pageNumber.compareTo(b.pageNumber);
-        return p != 0 ? p : a.bounds.top.compareTo(b.bounds.top);
-      });
-    final foreign = (_filter == _AnnFilter.all || _filter == _AnnFilter.foreign)
-        ? c.foreignAnnotations
-            .where((f) => _query.isEmpty || f.contents.toLowerCase().contains(_query.toLowerCase()))
-            .toList()
-        : const <ForeignAnnotation>[];
-    final empty = items.isEmpty && foreign.isEmpty;
+    final rows = _rowsFor(c);
+    final empty = rows.isEmpty;
 
     return Column(
       children: [
@@ -430,19 +482,19 @@ class _AnnotationListState extends State<_AnnotationList> {
         Expanded(
           child: empty
               ? const _Empty(icon: Icons.edit_note_rounded, title: '还没有批注', body: '用底部工具坞高亮文字、手写或添加便签，批注会自动汇总到这里，并可一键导出为 Markdown。')
-              : ListView(
+              : ListView.builder(
                   controller: w.scrollController,
                   padding: const EdgeInsets.fromLTRB(12, 2, 12, 12),
-                  children: [
-                    for (var i = 0; i < items.length; i++) ...[
-                      if (i == 0 || items[i - 1].pageNumber != items[i].pageNumber) _PageHeader(page: items[i].pageNumber),
-                      _AnnotationCard(annotation: items[i], widget: w),
-                    ],
-                    if (foreign.isNotEmpty) ...[
-                      const SectionLabel('来自其他软件的批注'),
-                      for (final f in foreign) _ForeignCard(annotation: f, onTap: () => w.onJumpToPage(f.pageNumber)),
-                    ],
-                  ],
+                  itemCount: rows.length,
+                  itemBuilder: (context, i) => switch (rows[i]) {
+                    _AnnPageHeaderRow(:final page) => _PageHeader(page: page),
+                    _AnnMarkRow(:final annotation) => _AnnotationCard(annotation: annotation, widget: w),
+                    _AnnForeignSectionRow() => const SectionLabel('来自其他软件的批注'),
+                    _AnnForeignMarkRow(:final annotation) => _ForeignCard(
+                      annotation: annotation,
+                      onTap: () => w.onJumpToPage(annotation.pageNumber),
+                    ),
+                  },
                 ),
         ),
         if (c.annotations.isNotEmpty || c.foreignAnnotations.isNotEmpty)
@@ -704,7 +756,11 @@ class _BookmarkList extends StatelessWidget {
         ),
         Expanded(
           child: c.bookmarks.isEmpty
-              ? const _Empty(icon: Icons.bookmarks_outlined, title: '还没有书签', body: '按 Ctrl+B 或点顶部的书签按钮，把重要的页面收藏起来。')
+              ? _Empty(
+                  icon: Icons.bookmarks_outlined,
+                  title: '还没有书签',
+                  body: '按 ${AppShortcuts.label(context, 'B')} 或点顶部的书签按钮，把重要的页面收藏起来。',
+                )
               : ListView(
                   controller: widget.scrollController,
                   padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
@@ -774,7 +830,9 @@ class _SearchResults extends StatelessWidget {
           return _Empty(
             icon: Icons.manage_search_rounded,
             title: s.isSearching ? '正在搜索…' : '全文搜索',
-            body: s.isSearching ? '已找到 ${matches.length} 处' : '点顶部的搜索按钮或按 Ctrl+F 输入关键词，结果会列在这里。',
+            body: s.isSearching
+                ? '已找到 ${matches.length} 处'
+                : '点顶部的搜索按钮或按 ${AppShortcuts.label(context, 'F')} 输入关键词，结果会列在这里。',
           );
         }
         return ListView.builder(

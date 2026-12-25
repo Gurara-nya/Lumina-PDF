@@ -23,6 +23,10 @@ uniform float uDebug;
 // Legibility: > 0 dims bright backdrops under dark glass (white symbols stay
 // readable over a white page); < 0 lifts dark backdrops under light glass.
 uniform float uLegibility;
+// Interior rectangle (left, top, right, bottom) deeper in than the bevel on a
+// single-pill pane: pixels strictly inside it have rim == 0 and skip SDF,
+// gradient and chromatic dispersion bit-for-bit identically.
+uniform vec4 uInner;
 uniform sampler2D uTexture;
 out vec4 fragColor;
 
@@ -52,29 +56,36 @@ vec2 uvAt(vec2 p) {
 }
 void main() {
   vec2 p=FlutterFragCoord().xy;
-  float d=field(p);
-  float rim=clamp(1.0+d/max(0.1,uBevel),0.0,1.0);
   vec2 center=uPills[0].xy + uPills[0].zw*0.5;
   vec2 base=center + (p-center)/(1.0+uMagnify);
-  vec2 shift=vec2(0.0);
-  if (rim > 0.0 && uDepth != 0.0) {
-    vec2 g;
-    if (uCount < 1.5) {
-      vec2 delta = p - center;
-      vec2 q = abs(delta) - uPills[0].zw*0.5 + uRadiusA.x;
-      g = max(q.x,q.y) > 0.0 ? max(q,0.0) * sign(delta) :
-          (q.x > q.y ? vec2(sign(delta.x),0.0) : vec2(0.0,sign(delta.y)));
-    } else {
-      g=vec2(field(p+vec2(0.5,0))-field(p-vec2(0.5,0)),
-          field(p+vec2(0,0.5))-field(p-vec2(0,0.5)));
+  bool inner = uDebug < 0.5 && p.x > uInner.x && p.x < uInner.z && p.y > uInner.y && p.y < uInner.w;
+  float rim = 0.0;
+  vec4 color;
+  if (inner) {
+    color = texture(uTexture, uvAt(base));
+  } else {
+    float d=field(p);
+    rim=clamp(1.0+d/max(0.1,uBevel),0.0,1.0);
+    vec2 shift=vec2(0.0);
+    if (rim > 0.0 && uDepth != 0.0) {
+      vec2 g;
+      if (uCount < 1.5) {
+        vec2 delta = p - center;
+        vec2 q = abs(delta) - uPills[0].zw*0.5 + uRadiusA.x;
+        g = max(q.x,q.y) > 0.0 ? max(q,0.0) * sign(delta) :
+            (q.x > q.y ? vec2(sign(delta.x),0.0) : vec2(0.0,sign(delta.y)));
+      } else {
+        g=vec2(field(p+vec2(0.5,0))-field(p-vec2(0.5,0)),
+            field(p+vec2(0,0.5))-field(p-vec2(0,0.5)));
+      }
+      float slope=1.0-sqrt(max(0.0,1.0-rim*rim));
+      shift=-g/max(length(g),0.0001)*smoothstep(0.0,1.0,slope)*uDepth;
     }
-    float slope=1.0-sqrt(max(0.0,1.0-rim*rim));
-    shift=-g/max(length(g),0.0001)*smoothstep(0.0,1.0,slope)*uDepth;
-  }
-  vec4 color=texture(uTexture,uvAt(base+shift));
-  if (rim > 0.0 && uDispersion > 0.0) {
-    color.r=texture(uTexture,uvAt(base+shift*(1.0+rim*uDispersion))).r;
-    color.b=texture(uTexture,uvAt(base+shift*(1.0-rim*uDispersion))).b;
+    color=texture(uTexture,uvAt(base+shift));
+    if (rim > 0.0 && uDispersion > 0.0) {
+      color.r=texture(uTexture,uvAt(base+shift*(1.0+rim*uDispersion))).r;
+      color.b=texture(uTexture,uvAt(base+shift*(1.0-rim*uDispersion))).b;
+    }
   }
   float luma=dot(color.rgb,vec3(0.2126,0.7152,0.0722));
   color.rgb=clamp(mix(vec3(luma),color.rgb,uSaturation)*uBrightness,vec3(0.0),vec3(color.a));

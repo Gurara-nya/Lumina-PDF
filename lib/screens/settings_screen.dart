@@ -152,7 +152,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             dividerIndent: 68,
             footer: LiquidGlassEngine.refractionAvailable
                 ? '当前设备支持真实光学折射（Impeller）。'
-                : '当前渲染器不支持折射着色器，将以磨砂 + 鲜艳度呈现玻璃。Android 默认支持；Windows 可用 --enable-impeller 启动。',
+                : '当前渲染器不支持折射着色器，将以磨砂 + 鲜艳度呈现玻璃。Android 与 Apple Silicon macOS 默认支持；Windows 可用 --enable-impeller 启动。',
             children: [
               Padding(
                 padding: const EdgeInsets.fromLTRB(18, 18, 18, 18),

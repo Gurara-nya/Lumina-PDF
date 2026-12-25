@@ -11,7 +11,7 @@ import 'package:ffi/ffi.dart';
 /// without it would otherwise simply time out.
 abstract final class SystemProxy {
   static const _ttl = Duration(seconds: 20);
-  static ({DateTime at, _WindowsProxy? proxy})? _cached;
+  static ({DateTime at, _OsProxy? proxy})? _cached;
 
   /// A [HttpClient.findProxy] directive for [uri]: `PROXY host:port; DIRECT`
   /// or `DIRECT`. Environment variables (`https_proxy` …) come first, as
@@ -19,10 +19,12 @@ abstract final class SystemProxy {
   static String directiveFor(Uri uri, {Map<String, String>? environment}) {
     final env = environment ?? Platform.environment;
     if (_hasProxyVariable(env)) return HttpClient.findProxyFromEnvironment(uri, environment: env);
-    if (!Platform.isWindows) return 'DIRECT';
+    if (!Platform.isWindows && !Platform.isMacOS) return 'DIRECT';
     final now = DateTime.now();
     final cached = _cached;
-    final proxy = cached != null && now.difference(cached.at) < _ttl ? cached.proxy : _readWindows();
+    final proxy = cached != null && now.difference(cached.at) < _ttl
+        ? cached.proxy
+        : (Platform.isWindows ? _readWindows() : _readMacOS());
     _cached = (at: now, proxy: proxy);
     return proxy?.directiveFor(uri) ?? 'DIRECT';
   }
@@ -34,8 +36,8 @@ abstract final class SystemProxy {
       final value = env[name];
       if (value != null && value.trim().isNotEmpty) return value.trim();
     }
-    if (!Platform.isWindows) return null;
-    final proxy = _readWindows();
+    if (!Platform.isWindows && !Platform.isMacOS) return null;
+    final proxy = Platform.isWindows ? _readWindows() : _readMacOS();
     _cached = (at: DateTime.now(), proxy: proxy);
     return proxy?.https ?? proxy?.http;
   }
@@ -49,30 +51,44 @@ abstract final class SystemProxy {
 
   /// For tests: parses the two registry values Windows keeps.
   static String windowsDirective(Uri uri, {required String server, String bypass = ''}) =>
-      _WindowsProxy.parse(server, bypass)?.directiveFor(uri) ?? 'DIRECT';
+      _OsProxy.parseWindows(server, bypass)?.directiveFor(uri) ?? 'DIRECT';
 
-  static _WindowsProxy? _readWindows() {
+  /// For tests: parses macOS `scutil --proxy` output.
+  static String macosDirective(Uri uri, {required String scutilOutput}) =>
+      _OsProxy.parseMacOS(scutilOutput)?.directiveFor(uri) ?? 'DIRECT';
+
+  static _OsProxy? _readWindows() {
     try {
       const key = r'Software\Microsoft\Windows\CurrentVersion\Internet Settings';
       if (_Registry.dword(key, 'ProxyEnable') != 1) return null;
       final server = _Registry.string(key, 'ProxyServer');
       if (server == null || server.trim().isEmpty) return null;
-      return _WindowsProxy.parse(server, _Registry.string(key, 'ProxyOverride') ?? '');
+      return _OsProxy.parseWindows(server, _Registry.string(key, 'ProxyOverride') ?? '');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static _OsProxy? _readMacOS() {
+    try {
+      final res = Process.runSync('/usr/sbin/scutil', const ['--proxy']);
+      if (res.exitCode != 0) return null;
+      return _OsProxy.parseMacOS(res.stdout?.toString() ?? '');
     } catch (_) {
       return null;
     }
   }
 }
 
-class _WindowsProxy {
-  _WindowsProxy(this.http, this.https, this.bypass);
+class _OsProxy {
+  _OsProxy(this.http, this.https, this.bypass);
 
   final String? http, https;
   final List<String> bypass;
 
   /// `ProxyServer` is either `host:port` for every protocol or
   /// `http=host:port;https=host:port;socks=…`. SOCKS alone cannot be used.
-  static _WindowsProxy? parse(String server, String override) {
+  static _OsProxy? parseWindows(String server, String override) {
     String? http, https, any;
     for (final part in server.split(';')) {
       final entry = part.trim();
@@ -94,7 +110,51 @@ class _WindowsProxy {
       for (final rule in override.split(';'))
         if (rule.trim().isNotEmpty) rule.trim().toLowerCase(),
     ];
-    return _WindowsProxy(http, https, bypass);
+    return _OsProxy(http, https, bypass);
+  }
+
+  /// Parses `scutil --proxy` dictionary output on macOS (e.g. set by FlClash,
+  /// ClashX, Surge, or System Settings → Network → Proxies).
+  static _OsProxy? parseMacOS(String text) {
+    final fields = <String, String>{};
+    final bypass = <String>[];
+    var inExceptions = false;
+    for (final raw in text.split('\n')) {
+      final line = raw.trim();
+      if (inExceptions) {
+        if (line == '}') {
+          inExceptions = false;
+          continue;
+        }
+        final sep = line.indexOf(' : ');
+        final entry = (sep >= 0 ? line.substring(sep + 3) : line).trim().toLowerCase();
+        if (entry.isNotEmpty) bypass.add(entry);
+        continue;
+      }
+      if (line.startsWith('ExceptionsList') && line.endsWith('{')) {
+        inExceptions = true;
+        continue;
+      }
+      final sep = line.indexOf(' : ');
+      if (sep > 0) {
+        fields[line.substring(0, sep).trim()] = line.substring(sep + 3).trim();
+      }
+    }
+    String? endpoint(String enableKey, String hostKey, String portKey) {
+      if (fields[enableKey] != '1') return null;
+      final host = fields[hostKey];
+      final port = fields[portKey];
+      if (host == null || host.isEmpty) return null;
+      return (port != null && port.isNotEmpty) ? '$host:$port' : host;
+    }
+
+    final http = endpoint('HTTPEnable', 'HTTPProxy', 'HTTPPort');
+    final https = endpoint('HTTPSEnable', 'HTTPSProxy', 'HTTPSPort') ?? http;
+    if (http == null && https == null) return null;
+    if (fields['ExcludeSimpleHostnames'] == '1' && !bypass.contains('<local>')) {
+      bypass.add('<local>');
+    }
+    return _OsProxy(http, https, bypass);
   }
 
   static String? _hostPort(String value) {

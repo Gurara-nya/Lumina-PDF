@@ -16,6 +16,7 @@ class LargeTitleScrollView extends StatefulWidget {
     this.subtitle,
     this.actions = const [],
     this.maxContentWidth = 1360,
+    this.cacheExtent,
   });
 
   final String title;
@@ -25,6 +26,7 @@ class LargeTitleScrollView extends StatefulWidget {
 
   /// Width of the centred content column on wide windows.
   final double maxContentWidth;
+  final double? cacheExtent;
 
   @override
   State<LargeTitleScrollView> createState() => _LargeTitleScrollViewState();
@@ -72,6 +74,7 @@ class _LargeTitleScrollViewState extends State<LargeTitleScrollView> {
         Positioned.fill(
           child: CustomScrollView(
             controller: _scroll,
+            scrollCacheExtent: widget.cacheExtent == null ? null : ScrollCacheExtent.pixels(widget.cacheExtent!),
             slivers: [
               SliverPadding(
                 padding: EdgeInsets.fromLTRB(margin, pad.top + (compact ? 14 : 26), margin, 14),
@@ -109,7 +112,8 @@ class _LargeTitleScrollViewState extends State<LargeTitleScrollView> {
           left: 0,
           right: 0,
           top: 0,
-          child: ValueListenableBuilder<double>(
+          child: RepaintBoundary(
+            child: ValueListenableBuilder<double>(
             valueListenable: _collapse,
             builder: (context, c, child) => IgnorePointer(
               ignoring: c < 0.5,
@@ -156,6 +160,7 @@ class _LargeTitleScrollViewState extends State<LargeTitleScrollView> {
                 ],
               ),
             ),
+          ),
           ),
         ),
       ],

@@ -408,83 +408,86 @@ class _NavigationDockState extends State<NavigationDock> with SingleTickerProvid
   Widget build(BuildContext context) {
     final destinations = widget.destinations;
     final n = destinations.length;
-    final media = MediaQuery.of(context);
-    final screenW = media.size.width - media.padding.horizontal;
-    final landscapePhone = media.size.height < 500;
-    final bottom = math.max(media.padding.bottom, landscapePhone ? 6.0 : 12.0) + (landscapePhone ? 4 : 9);
+    final size = MediaQuery.sizeOf(context);
+    final mediaPad = MediaQuery.paddingOf(context);
+    final screenW = size.width - mediaPad.horizontal;
+    final landscapePhone = size.height < 500;
+    final bottom = math.max(mediaPad.bottom, landscapePhone ? 6.0 : 12.0) + (landscapePhone ? 4 : 9);
     const h = Insets.dockHeight;
     const pad = 4.0;
     final barW = math.min(n <= 3 ? n * 86.0 + pad * 2 : 398.0, screenW - Insets.dockMargin * 2);
     final itemW = (barW - pad * 2) / n;
-    return Padding(
-      padding: EdgeInsets.only(bottom: bottom),
-      child: Center(
-        heightFactor: 1,
-        child: SizedBox(
-          width: barW,
-          height: h,
-          child: AnimatedBuilder(
-            animation: _m,
-            builder: (context, _) {
-              final m = _min.value.clamp(-0.1, 1.1);
-              final m1 = m.clamp(0.0, 1.0);
-              final full = Rect.fromLTWH(0, 0, barW, h);
-              final selected = Rect.fromLTWH(pad + widget.selectedIndex * itemW, 0, itemW, h);
-              final drop = Rect.fromCenter(center: selected.center, width: h + 6, height: h - 2);
-              final glass = Rect.lerp(full, drop, m)!;
-              return Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  Positioned.fromRect(
-                    rect: glass,
-                    child: LiquidGlass(
-                      borderRadius: glass.height / 2,
-                      variant: GlassVariant.regular,
-                      shadow: GlassShadow.dock,
-                      grouped: false,
-                      child: const SizedBox.expand(),
-                    ),
-                  ),
-                  Positioned.fill(
-                    child: IgnorePointer(
-                      ignoring: m1 > 0.4,
-                      child: LiquidSelector(
-                        count: n,
-                        selectedIndex: widget.selectedIndex,
-                        onSelected: widget.onSelected,
-                        height: h,
-                        platterOpacity: 1 - m1,
-                        itemBuilder: (context, i, emphasis, magnify) {
-                          final fade = i == widget.selectedIndex ? 1.0 : (1 - m1 * 1.6).clamp(0.0, 1.0);
-                          return Opacity(
-                            opacity: fade,
-                            child: _DockItem(
-                              destination: destinations[i],
-                              selected: widget.selectedIndex == i,
-                              onTap: () => widget.onSelected(i),
-                              emphasis: emphasis,
-                              magnify: magnify * (1 - 0.12 * m1 * (i == widget.selectedIndex ? 0 : 1)),
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                  ),
-                  if (m1 > 0.4)
+    return RepaintBoundary(
+      child: Padding(
+        padding: EdgeInsets.only(bottom: bottom),
+        child: Center(
+          heightFactor: 1,
+          child: SizedBox(
+            width: barW,
+            height: h,
+            child: AnimatedBuilder(
+              animation: _m,
+              builder: (context, _) {
+                final m = _min.value.clamp(-0.1, 1.1);
+                final m1 = m.clamp(0.0, 1.0);
+                final full = Rect.fromLTWH(0, 0, barW, h);
+                final selected = Rect.fromLTWH(pad + widget.selectedIndex * itemW, 0, itemW, h);
+                final drop = Rect.fromCenter(center: selected.center, width: h + 6, height: h - 2);
+                final glass = Rect.lerp(full, drop, m)!;
+                return Stack(
+                  clipBehavior: Clip.none,
+                  children: [
                     Positioned.fromRect(
                       rect: glass,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () {
-                          lightHaptic();
-                          widget.onExpand?.call();
-                        },
-                        child: const MouseRegion(cursor: SystemMouseCursors.click),
+                      child: LiquidGlass(
+                        borderRadius: glass.height / 2,
+                        variant: GlassVariant.regular,
+                        shadow: GlassShadow.dock,
+                        grouped: false,
+                        child: const SizedBox.expand(),
                       ),
                     ),
-                ],
-              );
-            },
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        ignoring: m1 > 0.4,
+                        child: LiquidSelector(
+                          count: n,
+                          selectedIndex: widget.selectedIndex,
+                          onSelected: widget.onSelected,
+                          height: h,
+                          platterOpacity: 1 - m1,
+                          itemBuilder: (context, i, emphasis, magnify) {
+                            final fade = i == widget.selectedIndex ? 1.0 : (1 - m1 * 1.6).clamp(0.0, 1.0);
+                            return Opacity(
+                              opacity: fade,
+                              child: _DockItem(
+                                destination: destinations[i],
+                                selected: widget.selectedIndex == i,
+                                onTap: () => widget.onSelected(i),
+                                emphasis: emphasis,
+                                magnify: magnify * (1 - 0.12 * m1 * (i == widget.selectedIndex ? 0 : 1)),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ),
+                    if (m1 > 0.4)
+                      Positioned.fromRect(
+                        rect: glass,
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () {
+                            lightHaptic();
+                            widget.onExpand?.call();
+                          },
+                          child: const MouseRegion(cursor: SystemMouseCursors.click),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
           ),
         ),
       ),

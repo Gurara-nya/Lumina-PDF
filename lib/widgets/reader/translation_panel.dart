@@ -966,10 +966,12 @@ class _TranslationWindow extends StatelessWidget {
         ),
         Flexible(
           fit: following ? FlexFit.loose : FlexFit.tight,
-          child: SpringSize(
-            alignment: Alignment.topCenter,
-            spring: _bodySpring,
-            child: _Body(controller: controller, onSetup: onSetup, onCopied: onCopied),
+          child: RepaintBoundary(
+            child: SpringSize(
+              alignment: Alignment.topCenter,
+              spring: _bodySpring,
+              child: _Body(controller: controller, onSetup: onSetup, onCopied: onCopied),
+            ),
           ),
         ),
       ],
