@@ -235,6 +235,17 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       _c.sourceSignature = _tab.sourceSignature ?? _c.sourceSignature;
       _arrive();
       _loadState();
+    } else if (_tab.status == TabStatus.ready &&
+        oldWidget.tab.renderPath != null &&
+        _tab.renderPath != null &&
+        oldWidget.tab.renderPath != _tab.renderPath) {
+      _c.canWrite = _tab.canWrite;
+      _c.sourceSignature = _tab.sourceSignature ?? _c.sourceSignature;
+      unawaited(
+        _c
+            .loadPersistedState(_tab.embedded, snapshot: _tab.initialBundle)
+            .then((_) => _revealRequested()),
+      );
     }
     if (oldWidget.isActive && !widget.isActive) {
       unawaited(_flushToPdf());
@@ -1875,14 +1886,228 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     ShellPage.settings => '设置',
   };
 
-  /// Reveals the annotation the reader was opened for (from the annotations
-  /// list), once the document and its annotations are ready.
+  /// Reveals the annotation or external deep-link jump (page, quote, and
+  /// incoming PaperBase highlights) the reader was opened for, once ready.
   void _revealRequested() {
     if (!mounted || !widget.isActive || !_viewer.isReady || !_c.isLoaded) return;
     final id = _app.takeFocus(_tab.id);
-    if (id == null) return;
-    final target = _c.annotations.where((a) => a.id == id).firstOrNull;
-    if (target != null) unawaited(_openAnnotation(target));
+    if (id != null) {
+      final target = _c.annotations.where((a) => a.id == id).firstOrNull;
+      if (target != null) unawaited(_openAnnotation(target));
+    }
+    final ext = _app.takeExternalJump(_tab.id);
+    if (ext != null) {
+      unawaited(_applyExternalJump(ext));
+    }
+  }
+
+  Future<void> _applyExternalJump(
+    ({int? page, String? quote, List<Map<String, dynamic>> marks}) ext,
+  ) async {
+    if (!mounted || !_viewer.isReady) return;
+    final doc = _document;
+    final cache = _text;
+
+    // 1. Materialize any PaperBase-authored highlights not yet in Lumina.
+    if (ext.marks.isNotEmpty && doc != null && cache != null) {
+      final existingIds = _c.annotations.map((a) => a.id).toSet();
+      final imported = <PdfAnnotation>[];
+      for (final m in ext.marks) {
+        final markId = (m['id'] as String? ?? '').trim();
+        final quote = (m['quote'] as String? ?? '').trim();
+        if (markId.isEmpty || quote.isEmpty || existingIds.contains(markId)) {
+          continue;
+        }
+        final pageNum = ((m['pageNumber'] as num?)?.toInt() ?? 1).clamp(
+          1,
+          doc.pages.length,
+        );
+        final idx = await cache.page(pageNum);
+        if (idx == null || idx.isEmpty) continue;
+        final range = _locateQuoteInPageText(
+          idx.text,
+          quote,
+          hintOffset: (m['at'] as num?)?.toInt(),
+        );
+        if (range == null) continue;
+        final pdfPage = doc.pages[pageNum - 1];
+        final rects = idx.lineRects(
+          range.$1,
+          range.$2,
+          pageAspect: pdfPage.height > 0 ? pdfPage.width / pdfPage.height : null,
+        );
+        if (rects.isEmpty) continue;
+        final colorValue = (m['colorValue'] as num?)?.toInt() ?? 0xFFFFD43B;
+        final comment = (m['comment'] as String? ?? '').trim();
+        final createdAt =
+            DateTime.tryParse(m['createdAt'] as String? ?? '') ?? DateTime.now();
+        imported.add(
+          TextMarkupAnnotation(
+            id: markId,
+            pageNumber: pageNum,
+            colorValue: colorValue,
+            opacity: 0.5,
+            createdAt: createdAt,
+            author: 'PaperBase',
+            comment: comment,
+            markupKind: TextMarkupKind.highlight,
+            rects: rects,
+            quotedText: quote,
+          ),
+        );
+        existingIds.add(markId);
+      }
+      if (imported.isNotEmpty && mounted) {
+        _c.addAnnotations(imported);
+      }
+    }
+
+    if (!mounted || !_viewer.isReady) return;
+
+    // 2. Jump to requested page and scroll/highlight requested quote.
+    final targetPage = ext.page?.clamp(1, math.max(1, _c.pageCount)).toInt();
+    if (targetPage != null) {
+      _goToPage(targetPage);
+    }
+
+    final rawQuote = ext.quote?.trim() ?? '';
+    if (rawQuote.isNotEmpty) {
+      var scrolled = false;
+      final searchPage = targetPage ?? _c.currentPage;
+      if (doc != null &&
+          cache != null &&
+          searchPage >= 1 &&
+          searchPage <= doc.pages.length) {
+        final idx = await cache.page(searchPage);
+        if (idx != null && !idx.isEmpty && mounted && _viewer.isReady) {
+          final range = _locateQuoteInPageText(idx.text, rawQuote);
+          if (range != null &&
+              searchPage - 1 < _viewer.layout.pageLayouts.length) {
+            final pdfPage = doc.pages[searchPage - 1];
+            final rects = idx.lineRects(
+              range.$1,
+              range.$2,
+              pageAspect:
+                  pdfPage.height > 0 ? pdfPage.width / pdfPage.height : null,
+            );
+            if (rects.isNotEmpty) {
+              var bounds = rects.first.asRect;
+              for (final r in rects.skip(1)) {
+                bounds = bounds.expandToInclude(r.asRect);
+              }
+              final layout = _viewer.layout.pageLayouts[searchPage - 1];
+              final docRect = Rect.fromLTRB(
+                layout.left + bounds.left * layout.width,
+                layout.top + bounds.top * layout.height,
+                layout.left + bounds.right * layout.width,
+                layout.top + bounds.bottom * layout.height,
+              );
+              await _viewer.ensureVisible(
+                docRect.inflate(80),
+                duration: const Duration(milliseconds: 340),
+              );
+              scrolled = true;
+            }
+          }
+        }
+      }
+      if (mounted && _viewer.isReady) {
+        final snippet = _distinctiveSearchSnippet(rawQuote);
+        if (snippet.isNotEmpty) {
+          _searcher.startTextSearch(
+            snippet,
+            caseInsensitive: true,
+            goToFirstMatch: !scrolled && targetPage == null,
+          );
+        }
+      }
+    }
+  }
+
+  static String _distinctiveSearchSnippet(String quote) {
+    final clean = quote
+        .replaceAll(RegExp(r'-\s+'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (clean.length <= 48) return clean;
+    final cut = clean.lastIndexOf(' ', 48);
+    return cut >= 18 ? clean.substring(0, cut) : clean.substring(0, 48);
+  }
+
+  static (int, int)? _locateQuoteInPageText(
+    String pageText,
+    String quote, {
+    int? hintOffset,
+  }) {
+    if (pageText.isEmpty || quote.trim().isEmpty) return null;
+    // Build whitespace-tolerant normalized index map back into `pageText`.
+    final normChars = <int>[];
+    final origIdx = <int>[];
+    var prevSpace = true;
+    for (var i = 0; i < pageText.length; i++) {
+      final cu = pageText.codeUnitAt(i);
+      // Skip soft hyphen / line-wrap hyphen before newline.
+      if ((cu == 0x2D || cu == 0xAD) &&
+          i + 1 < pageText.length &&
+          (pageText.codeUnitAt(i + 1) == 0x0A ||
+              pageText.codeUnitAt(i + 1) == 0x0D)) {
+        continue;
+      }
+      final isWs = cu <= 0x20 || cu == 0xA0;
+      if (isWs) {
+        if (!prevSpace) {
+          normChars.add(0x20);
+          origIdx.add(i);
+          prevSpace = true;
+        }
+      } else {
+        normChars.add(
+          (cu >= 0x41 && cu <= 0x5A) ? (cu + 32) : cu,
+        );
+        origIdx.add(i);
+        prevSpace = false;
+      }
+    }
+    if (normChars.isNotEmpty && normChars.last == 0x20) {
+      normChars.removeLast();
+      origIdx.removeLast();
+    }
+    final hay = String.fromCharCodes(normChars);
+    final needle = quote
+        .toLowerCase()
+        .replaceAll(RegExp(r'-\s+'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (needle.isEmpty) return null;
+
+    for (final candidate in [
+      needle,
+      if (needle.length > 42) needle.substring(0, 42).trim(),
+    ]) {
+      var bestPos = -1;
+      var bestDist = 1 << 30;
+      var from = 0;
+      while (true) {
+        final pos = hay.indexOf(candidate, from);
+        if (pos < 0) break;
+        final origStart = origIdx[pos];
+        final dist = hintOffset == null ? 0 : (origStart - hintOffset).abs();
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestPos = pos;
+        }
+        if (hintOffset == null) break;
+        from = pos + 1;
+      }
+      if (bestPos >= 0) {
+        final endNorm = (bestPos + candidate.length - 1).clamp(
+          0,
+          origIdx.length - 1,
+        );
+        return (origIdx[bestPos], origIdx[endNorm]);
+      }
+    }
+    return null;
   }
 
   /// The reader's shortcuts, except those a text field being typed into needs

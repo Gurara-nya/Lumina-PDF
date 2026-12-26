@@ -65,6 +65,27 @@ class DocumentFileService {
   /// Characters Windows and Android refuse in file names.
   static final _unsafeFileChars = RegExp(r'[\\/:*?"<>|\x00-\x1F]');
 
+  /// Optional platform hook that mirrors in-place PDF saves back to an Android
+  /// writable `content://` provider URI (such as PaperBase's `FileProvider`).
+  Future<bool> Function(String localPath, String contentUri)? contentUriWriter;
+  final Map<String, String> _writableContentUris = {};
+
+  static String _pathKey(String path) {
+    final normalized = p.normalize(p.absolute(path));
+    return Platform.isWindows ? normalized.toLowerCase() : normalized;
+  }
+
+  /// Associates [localPath] with a writable external `content://` URI so saves
+  /// mirror directly back to the caller app without manual re-sharing.
+  void registerWritableContentUri(String localPath, String? contentUri) {
+    final key = _pathKey(localPath);
+    if (contentUri == null || contentUri.isEmpty) {
+      _writableContentUris.remove(key);
+    } else {
+      _writableContentUris[key] = contentUri;
+    }
+  }
+
   Directory? _renderDir;
 
   Future<Directory> _renders() async {
@@ -186,11 +207,13 @@ class DocumentFileService {
     required String author,
     Map<String, String> quotes = const {},
     String? expectedSourceSignature,
-  }) {
+  }) async {
     final marks = List<PdfAnnotation>.of(annotations);
-    return _serialized(path, () => Isolate.run(() => _updateFile(
+    final outcome = await _serialized(path, () => Isolate.run(() => _updateFile(
       path, expectedSourceSignature, marks, author, quotes,
     )));
+    await _mirrorToContentUriIfNeeded(path);
+    return outcome;
   }
 
   /// Builds an annotated copy and lets the user choose where to save it.
@@ -228,7 +251,17 @@ class DocumentFileService {
     final outcome = await _serialized(path, () => Isolate.run(() => _updateFile(
       path, expectedSourceSignature, null, '', const {},
     )));
+    await _mirrorToContentUriIfNeeded(path);
     return outcome.sourceSignature;
+  }
+
+  Future<void> _mirrorToContentUriIfNeeded(String path) async {
+    final writer = contentUriWriter;
+    final targetUri = _writableContentUris[_pathKey(path)];
+    if (writer == null || targetUri == null) return;
+    try {
+      await writer(path, targetUri);
+    } catch (_) {}
   }
 
   static final _pendingWrites = <String, Future<void>>{};

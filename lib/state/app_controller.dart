@@ -11,6 +11,7 @@ import 'package:uuid/uuid.dart';
 import '../models/document_session.dart';
 import '../models/preferences.dart';
 import '../services/document_file_service.dart';
+import '../services/external_files.dart' show ExternalOpenRequest;
 import '../services/sample_pdf_service.dart';
 import '../services/storage_service.dart';
 import '../services/thumbnail_service.dart';
@@ -69,6 +70,10 @@ class AppController extends ChangeNotifier {
 
   /// Annotations a reader should reveal once it is ready, by tab id.
   final Map<String, String> _focus = {};
+
+  /// External deep-link jump (page, quote search, and incoming PaperBase marks)
+  /// requested for a tab, handed out once when its reader is ready.
+  final Map<String, ({int? page, String? quote, List<Map<String, dynamic>> marks})> _externalJumps = {};
 
   final _settings = _Signal(), _workspace = _Signal(), _library = _Signal(), _shelf = _Signal();
 
@@ -189,6 +194,10 @@ class AppController extends ChangeNotifier {
   /// The annotation the reader of [tabId] should reveal, handed out once.
   String? takeFocus(String tabId) => _focus.remove(tabId);
 
+  /// External page/quote/marks jump requested for [tabId], handed out once.
+  ({int? page, String? quote, List<Map<String, dynamic>> marks})? takeExternalJump(String tabId) =>
+      _externalJumps.remove(tabId);
+
   void closeTab(String id) {
     final idx = _tabs.indexWhere((t) => t.id == id);
     if (idx < 0) return;
@@ -196,6 +205,7 @@ class AppController extends ChangeNotifier {
     _flushers.remove(id);
     _liveBundles.remove(id);
     _focus.remove(id);
+    _externalJumps.remove(id);
     if (_activeTabId == id) {
       _activeTabId = _tabs.isEmpty ? null : _tabs[idx.clamp(0, _tabs.length - 1)].id;
     }
@@ -263,6 +273,8 @@ class AppController extends ChangeNotifier {
 
   /// Opens (or switches to) a document. With [focusAnnotation], a new reader
   /// starts on [focusPage], and the reader reveals that annotation once ready.
+  /// With [focusQuote] or [paperbaseMarks], the reader highlights the requested
+  /// passage and materializes incoming PaperBase highlights.
   Future<OpenDocumentTab> openDocument(
     String filePath, {
     String? customTitle,
@@ -270,18 +282,56 @@ class AppController extends ChangeNotifier {
     Rect? origin,
     String? focusAnnotation,
     int? focusPage,
+    String? focusQuote,
+    List<Map<String, dynamic>> paperbaseMarks = const [],
+    bool reloadIfOpen = false,
   }) async {
     final normalized = p.normalize(filePath);
-    for (final tab in _tabs) {
+    final hasExtJump =
+        focusPage != null ||
+        (focusQuote != null && focusQuote.trim().isNotEmpty) ||
+        paperbaseMarks.isNotEmpty;
+    for (var idx = 0; idx < _tabs.length; idx++) {
+      final tab = _tabs[idx];
       if (_same(tab.path, normalized)) {
         launchOrigin.value = origin;
         if (focusAnnotation != null) _focus[tab.id] = focusAnnotation;
+        if (hasExtJump) {
+          _externalJumps[tab.id] = (
+            page: focusPage,
+            quote: focusQuote,
+            marks: paperbaseMarks,
+          );
+        }
+        if (reloadIfOpen && tab.status == TabStatus.ready) {
+          final oldRender = tab.renderPath;
+          try {
+            final prepared = await files.prepare(tab.path);
+            final saved = await storage.loadBundle(tab.path);
+            final writable =
+                prepared.canWriteAnnotations && await files.isWritable(tab.path);
+            _tabs[idx] = tab.copyWith(
+              renderPath: prepared.renderPath,
+              sourceSignature: prepared.sourceSignature,
+              embedded: prepared.embedded,
+              initialBundle: saved,
+              initialPage: focusPage ?? tab.initialPage,
+              canWrite: writable,
+            );
+            if (oldRender != null && oldRender != prepared.renderPath) {
+              Future<void>.delayed(
+                const Duration(seconds: 4),
+                () => files.discardRenderCopy(oldRender),
+              );
+            }
+          } catch (_) {}
+        }
         if (_activeTabId == tab.id) {
           _notify(workspace: true);
         } else {
           switchTab(tab.id);
         }
-        return _opening[tab.id] ?? Future.value(tab);
+        return _opening[tab.id] ?? Future.value(_tabs[idx]);
       }
     }
     final previous = _recents.where((d) => _same(d.path, normalized)).firstOrNull;
@@ -295,6 +345,13 @@ class AppController extends ChangeNotifier {
     _tabs.add(tab);
     _activeTabId = tab.id;
     if (focusAnnotation != null) _focus[tab.id] = focusAnnotation;
+    if (hasExtJump) {
+      _externalJumps[tab.id] = (
+        page: focusPage,
+        quote: focusQuote,
+        marks: paperbaseMarks,
+      );
+    }
     final future = _prepareTab(tab, previous, isSample, DateTime.now(), startPage: focusPage);
     _opening[tab.id] = future;
     _notify(workspace: true);
@@ -390,15 +447,36 @@ class AppController extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<List<OpenDocumentTab>> openExternalPaths(List<String> paths) async {
+  Future<List<OpenDocumentTab>> openExternalPaths(List<String> paths) =>
+      openExternalRequests([
+        for (final path in paths) ExternalOpenRequest(path: path),
+      ]);
+
+  Future<List<OpenDocumentTab>> openExternalRequests(
+    List<ExternalOpenRequest> requests,
+  ) async {
     final seen = <String>{};
     final opened = <OpenDocumentTab>[];
-    for (final path in paths) {
-      if (p.extension(path).toLowerCase() != '.pdf') continue;
-      final normalized = p.normalize(p.absolute(path));
+    for (final req in requests) {
+      if (p.extension(req.path).toLowerCase() != '.pdf') continue;
+      final normalized = p.normalize(p.absolute(req.path));
       if (!seen.add(p.canonicalize(normalized))) continue;
+      if (req.migratedFrom != null && req.migratedFrom!.isNotEmpty) {
+        await relocateRecent(req.migratedFrom!, normalized);
+      }
+      if (req.writableUri != null && req.writableUri!.isNotEmpty) {
+        files.registerWritableContentUri(normalized, req.writableUri);
+      }
       try {
-        opened.add(await openDocument(normalized));
+        opened.add(
+          await openDocument(
+            normalized,
+            focusPage: req.page,
+            focusQuote: req.quote,
+            paperbaseMarks: req.paperbaseMarks,
+            reloadIfOpen: req.reloadIfOpen,
+          ),
+        );
       } on FileSystemException {
         // A missing item must not prevent the remaining documents opening.
       }
